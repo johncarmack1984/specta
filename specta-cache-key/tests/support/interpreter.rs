@@ -1,4 +1,4 @@
-//! Runs the VCL specta-vcl generates the way Vinyl or Fastly would.
+//! Runs the VCL specta-cache-key generates the way Vinyl or Fastly would.
 //!
 //! The interpreter reads the generated text back (the guard, the edge-key
 //! statements, the route branches and each route's statements) and executes

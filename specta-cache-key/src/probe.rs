@@ -39,7 +39,7 @@ struct Stop(Probed);
 
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("specta-vcl's key probe stopped the deserializer")
+        f.write_str("specta-cache-key's key probe stopped the deserializer")
     }
 }
 

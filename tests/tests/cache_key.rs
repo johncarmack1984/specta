@@ -1,4 +1,4 @@
-// specta-vcl: cache key configuration that keeps only the query parameters a route's origins read.
+// specta-cache-key: the cache key configuration that keeps only the query parameters a route's origins read.
 
 use std::{fmt, fmt::Write as _};
 
@@ -7,7 +7,7 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use specta::Type;
-use specta_vcl::{
+use specta_cache_key::{
     Akamai, CloudFront, CloudFrontQueryStrings, Dialect, Profile, Route, Routes, Vcl,
 };
 
@@ -126,12 +126,12 @@ fn akamai_rule() {
         .edge_keys(["__token__"])
         .export(&edge_routes())
         .expect("the route table is valid");
-    insta::assert_snapshot!("vcl-akamai", rule);
+    insta::assert_snapshot!("akamai", rule);
     let rule = Akamai::default()
         .rule_name("cache key for origins that aren't Rust")
         .export(&origins())
         .expect("the route table is valid");
-    insta::assert_snapshot!("vcl-akamai-origins", rule);
+    insta::assert_snapshot!("akamai-origins", rule);
 }
 
 #[test]
@@ -140,11 +140,11 @@ fn cloudfront_behaviors() {
         .signed_urls(true)
         .export(&edge_routes())
         .expect("the route table is valid");
-    insta::assert_snapshot!("vcl-cloudfront", behaviors);
+    insta::assert_snapshot!("cloudfront", behaviors);
     let behaviors = CloudFront::default()
         .export(&origins())
         .expect("the route table is valid");
-    insta::assert_snapshot!("vcl-cloudfront-origins", behaviors);
+    insta::assert_snapshot!("cloudfront-origins", behaviors);
 }
 
 #[test]
@@ -444,7 +444,7 @@ fn errors() {
         };
         let _ = writeln!(out, "{name}: {result}");
     }
-    insta::assert_snapshot!("vcl-errors", out);
+    insta::assert_snapshot!("errors", out);
 }
 
 #[test]

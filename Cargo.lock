@@ -2144,6 +2144,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "specta-cache-key"
+version = "0.0.1"
+dependencies = [
+ "fancy-regex",
+ "http",
+ "proptest",
+ "serde",
+ "serde_html_form",
+ "serde_json",
+ "serde_urlencoded",
+ "specta",
+ "specta-serde",
+ "thiserror",
+]
+
+[[package]]
 name = "specta-csharp"
 version = "0.0.7"
 dependencies = [
@@ -2310,6 +2326,7 @@ dependencies = [
  "smallvec",
  "smol_str 0.3.7",
  "specta",
+ "specta-cache-key",
  "specta-csharp",
  "specta-effect",
  "specta-elm",
@@ -2326,7 +2343,6 @@ dependencies = [
  "specta-typescript",
  "specta-util",
  "specta-valibot",
- "specta-vcl",
  "specta-zod",
  "tempfile",
  "thiserror",
@@ -2365,22 +2381,6 @@ dependencies = [
  "specta-serde",
  "specta-typescript",
  "specta-util",
-]
-
-[[package]]
-name = "specta-vcl"
-version = "0.0.1"
-dependencies = [
- "fancy-regex",
- "http",
- "proptest",
- "serde",
- "serde_html_form",
- "serde_json",
- "serde_urlencoded",
- "specta",
- "specta-serde",
- "thiserror",
 ]
 
 [[package]]

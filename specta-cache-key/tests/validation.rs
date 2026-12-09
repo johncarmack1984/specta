@@ -8,13 +8,15 @@
 //! Terraform provider (`pkg/providers/property/ruleformats/rule_format_*.gen.go`,
 //! generated from the Property Manager API's rule format schemas), a test
 //! checks every behavior and criterion the rule uses against it. Without them
-//! the tests report that they skipped.
+//! the tests report that they skipped. PAPI's own validation, a dry run that
+//! saves nothing, needs Akamai API credentials and a property version, so the
+//! provider's schema stands in for it.
 
 use std::{collections::BTreeMap, fs, path::PathBuf, process::Command};
 
 use fancy_regex::Regex;
 use serde_json::Value;
-use specta_vcl::{Akamai, CloudFront, CloudFrontQueryStrings, Profile, Route, Routes};
+use specta_cache_key::{Akamai, CloudFront, CloudFrontQueryStrings, Profile, Route, Routes};
 
 /// The keys the edge reads and removes.
 const EDGE_KEYS: &[&str] = &["token"];
@@ -80,7 +82,7 @@ fn the_aws_cli_accepts_every_cache_policy_and_path_pattern() {
         eprintln!("skipped: the AWS CLI is not on PATH");
         return;
     }
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-vcl-cloudfront");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-cache-key-cloudfront");
     fs::create_dir_all(&dir).expect("the scratch directory exists");
     for signed_urls in [false, true] {
         let json = CloudFront::default()
@@ -131,8 +133,8 @@ fn the_aws_cli_accepts_every_cache_policy_and_path_pattern() {
             })
             .collect();
         let distribution = serde_json::json!({
-            "CallerReference": "specta-vcl",
-            "Comment": "specta-vcl path patterns",
+            "CallerReference": "specta-cache-key",
+            "Comment": "specta-cache-key path patterns",
             "Enabled": false,
             "Origins": { "Quantity": 1, "Items": [{
                 "Id": "origin",

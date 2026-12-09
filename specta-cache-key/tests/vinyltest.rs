@@ -26,7 +26,7 @@ use proptest::{
 };
 
 use cases::{CASES, HOST};
-use specta_vcl::{Dialect, Profile, Route, Routes, Vcl};
+use specta_cache_key::{Dialect, Profile, Route, Routes, Vcl};
 use vinyl::{run_vinyltest, tree, vtc_string};
 
 const SEED: [u8; 32] = *b"specta-vcl in vinyld, same seed!";
@@ -97,7 +97,7 @@ fn vtc(vcl_path: &Path, corpus: &[(usize, String)], sort: bool) -> Result<String
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "vtest \"specta-vcl differential, sort {sort}\"\n\n\
+        "vtest \"specta-cache-key differential, sort {sort}\"\n\n\
          vinyl v1 -vcl {{\n\
          {import}\
          \tbackend default none;\n\
@@ -200,7 +200,7 @@ fn shield_vtc(vcl_path: &Path, corpus: &[(usize, String)]) -> Result<String, Str
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "vtest \"specta-vcl behind a shield\"\n\n\
+        "vtest \"specta-cache-key behind a shield\"\n\n\
          server s0 {{\n\
          \trxreq\n\
          \ttxresp -hdr \"Connection: close\"\n\
@@ -276,7 +276,7 @@ fn limits_vtc(vcl_path: &Path, max_len: usize) -> String {
         fill(format!("{page}?"), "&", "cursor=1") + "2",
     ];
     let mut out = format!(
-        "vtest \"specta-vcl at the size limits\"\n\n\
+        "vtest \"specta-cache-key at the size limits\"\n\n\
          vinyl v1 -arg \"-p http_req_size=131072 -p workspace_client=1m\" -vcl {{\n\
          \tbackend default none;\n\
          \tinclude \"{}\";\n\
@@ -312,7 +312,7 @@ fn limits_vtc(vcl_path: &Path, max_len: usize) -> String {
 }
 
 fn scratch() -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-vcl-vinyltest");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-cache-key-vinyltest");
     fs::create_dir_all(&dir).expect("the scratch directory exists");
     dir
 }

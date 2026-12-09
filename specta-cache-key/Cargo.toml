@@ -1,12 +1,12 @@
 [package]
-name = "specta-vcl"
+name = "specta-cache-key"
 description = "Generate the cache key configuration that keeps only the query parameters your origins read"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/specta-rs/specta"
-documentation = "https://docs.rs/specta-vcl/latest/specta-vcl"
+documentation = "https://docs.rs/specta-cache-key/latest/specta-cache-key"
 keywords = ["specta", "vcl", "cdn", "cache", "typesafe"]
 categories = ["web-programming", "caching"]
 readme = "../README.md"

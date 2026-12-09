@@ -5,7 +5,7 @@
 //! A cache keys on the whole URL, so `utm_source`, `fbclid` and cache-busting
 //! parameters split one response into many cache objects. Dropping them by name
 //! means knowing every parameter the origin reads, and a configuration that
-//! drops one the origin does read serves the wrong response. specta-vcl takes
+//! drops one the origin does read serves the wrong response. specta-cache-key takes
 //! the list from a [`Profile`] of each origin: the type a Rust handler
 //! deserializes, after serde's renames, aliases and flattening, or the
 //! documented behavior of an origin Specta can't see, such as an S3 bucket or a
@@ -18,7 +18,7 @@
 //! ```rust
 //! use serde::Deserialize;
 //! use specta::Type;
-//! use specta_vcl::{Akamai, CloudFront, Dialect, Profile, Route, Routes, Vcl};
+//! use specta_cache_key::{Akamai, CloudFront, Dialect, Profile, Route, Routes, Vcl};
 //!
 //! #[derive(Type, Deserialize)]
 //! #[serde(rename_all = "camelCase")]

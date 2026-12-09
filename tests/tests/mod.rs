@@ -16,6 +16,7 @@ mod attributes;
 mod bound;
 mod bound_nested;
 mod builtin_wire_mappings;
+mod cache_key;
 mod core_type_impls;
 mod csharp;
 mod declaration_body;
@@ -82,7 +83,6 @@ mod typescript_alias_analysis;
 mod typescript_precedence;
 mod utils;
 mod valibot;
-mod vcl;
 mod zod;
 
 pub use types::{types, types_phased};

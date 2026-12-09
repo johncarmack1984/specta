@@ -17,7 +17,7 @@ use proptest::{
 };
 
 use cases::{CASES, HOST};
-use specta_vcl::Dialect;
+use specta_cache_key::Dialect;
 
 const SEED: [u8; 32] = *b"specta-vcl in falco, same seed!!";
 const SAMPLES: usize = 1500;
@@ -174,7 +174,7 @@ fn falco_hands_on_the_urls_the_spec_expects() {
     let corpus = corpus();
     for sort in [false, true] {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("specta-vcl-falco-sort-{sort}"));
+            .join(format!("specta-cache-key-falco-sort-{sort}"));
         fs::create_dir_all(&dir).expect("the scratch directory exists");
         let main = format!(
             "{}\nsub vcl_recv {{\n  #FASTLY recv\n  return (lookup);\n}}\n\n\

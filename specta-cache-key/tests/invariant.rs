@@ -20,7 +20,7 @@ use proptest::{
 use cases::{CASES, EDGE_KEYS, HOST};
 use edges::{AkamaiRule, CloudFrontBehaviors, encodes_a_read_key, glob_matches, without};
 use interpreter::Program;
-use specta_vcl::{Akamai, CloudFront, Dialect};
+use specta_cache_key::{Akamai, CloudFront, Dialect};
 
 const SEED: [u8; 32] = *b"specta-vcl never changes answers";
 

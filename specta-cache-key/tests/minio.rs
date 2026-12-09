@@ -35,15 +35,15 @@ use proptest::{
 };
 
 use cases::{CASES, HOST};
-use specta_vcl::Dialect;
+use specta_cache_key::Dialect;
 
 const SEED: [u8; 32] = *b"specta-vcl against MinIO, seed!!";
 const SAMPLES: usize = 400;
 const BUCKET: &str = "media";
 const OBJECT: &str = "clip.mp4";
-const BODY: &str = "specta-vcl";
-const ACCESS_KEY: &str = "specta-vcl";
-const SECRET_KEY: &str = "specta-vcl-test-secret";
+const BODY: &str = "specta-cache-key";
+const ACCESS_KEY: &str = "specta-cache-key";
+const SECRET_KEY: &str = "specta-cache-key-test-secret";
 
 /// The response headers a GET's query can override.
 const HEADERS: &[&str] = &[
@@ -374,7 +374,7 @@ fn minio_answers_the_same_through_the_generated_vcl() {
         return;
     }
 
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-vcl-minio");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-cache-key-minio");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("data")).expect("the scratch directory exists");
     let minio = start_minio(&minio, &dir);

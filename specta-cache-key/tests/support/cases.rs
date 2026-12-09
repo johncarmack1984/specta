@@ -5,7 +5,7 @@ use std::{cmp::Ordering, fmt::Debug};
 use proptest::{collection::vec, prelude::*, sample::select};
 use serde::{Deserialize, de::DeserializeOwned};
 use specta::Type;
-use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Routes, Vcl};
+use specta_cache_key::{CloudFrontQueryStrings, Dialect, Profile, Route, Routes, Vcl};
 
 /// The host every test request is sent to.
 pub const HOST: &str = "example.com";

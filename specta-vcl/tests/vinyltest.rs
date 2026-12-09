@@ -1,20 +1,23 @@
 //! Runs the generated VCL in Vinyl Cache and checks each URL it hands on.
 //!
-//! Set `SPECTA_VINYL_TREE` to a built `vinyl-cache` source tree. For the VCL
-//! with sorting off and then on, the test writes it and a `.vtc` file that
-//! sends a corpus of URLs through it, then runs the tree's `vinyltest` twice,
-//! the second time with the PCRE2 JIT off. Without the variable the test
-//! reports that it skipped.
+//! Set `SPECTA_VINYL_TREE` to a built `vinyl-cache` source tree. The tests
+//! write the generated VCL and `.vtc` files that send URLs through it, then
+//! run the tree's `vinyltest` twice, the second time with the PCRE2 JIT off.
+//! They send a seeded corpus with sorting off and then on, send it again
+//! through the same VCL on an edge and a shield in front of a server that
+//! reports the URL it receives, and send URLs at the size limits. Without
+//! the variable the tests report that they skipped.
 
 #[path = "support/cases.rs"]
 mod cases;
+#[path = "support/vinyl.rs"]
+mod vinyl;
 
 use std::{
     cmp::Ordering,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use proptest::{
@@ -23,7 +26,8 @@ use proptest::{
 };
 
 use cases::{CASES, HOST};
-use specta_vcl::Dialect;
+use specta_vcl::{Dialect, Profile, Route, Vcl};
+use vinyl::{run_vinyltest, tree, vtc_string};
 
 const SEED: [u8; 32] = *b"specta-vcl in vinyld, same seed!";
 const SAMPLES: usize = 1500;
@@ -71,24 +75,6 @@ fn has_ties(url: &str) -> bool {
             .skip(index + 1)
             .any(|b| a != b && cases::compare_params(a, b) == Ordering::Equal)
     })
-}
-
-/// `text` as a VTC string body: `"` and `\` escaped, `$` hidden from macro
-/// expansion, and every byte outside printable ASCII written as `\xHH`.
-fn vtc_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        match byte {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'$' => out.push_str("\\x24"),
-            0x21..=0x7e => out.push(char::from(byte)),
-            _ => {
-                let _ = write!(out, "\\x{byte:02x}");
-            }
-        }
-    }
-    out
 }
 
 fn vtc(vcl_path: &Path, corpus: &[(usize, String)], sort: bool) -> Result<String, String> {
@@ -161,25 +147,149 @@ fn vtc(vcl_path: &Path, corpus: &[(usize, String)], sort: bool) -> Result<String
             );
         }
     }
+
+    // A signature check scans the whole query, one PCRE2 call over a URL near
+    // the length bound, so it must stay inside Vinyl's match limits.
+    if let Some(case) = CASES.iter().find(|case| !case.passthrough.is_empty()) {
+        let scan = format!("{}?{}", case.path, "a=1&".repeat(1000));
+        let signed = format!("{scan}X-Amz-Signature=abc");
+        for url in [scan, signed] {
+            let expected = cases::expected(case, &url, 4096, sort);
+            let _ = writeln!(
+                out,
+                "\ttxreq -url \"{url}\" -hdr \"Host: {HOST}\"\n\trxresp\n\texpect resp.status == 200\n\texpect resp.body == \"{expected}\""
+            );
+        }
+    }
     out.push_str("} -run\n");
     Ok(out)
 }
 
-#[test]
-fn vinyld_hands_on_the_urls_the_spec_expects() {
-    let Some(tree) = std::env::var_os("SPECTA_VINYL_TREE").map(PathBuf::from) else {
-        eprintln!("skipped: set SPECTA_VINYL_TREE to a built vinyl-cache tree to run this test");
-        return;
-    };
-    let vinyltest = tree.join("bin").join("vinyltest").join("vinyltest");
-    assert!(
-        vinyltest.exists(),
-        "SPECTA_VINYL_TREE has no {}",
-        vinyltest.display()
+/// A shield (`v2`) running the same VCL as the edge (`v1`): the URL the
+/// origin receives, which the shield reports, must be the one a single tier
+/// would hand on.
+fn shield_vtc(vcl_path: &Path, corpus: &[(usize, String)]) -> Result<String, String> {
+    let include = vcl_path.display();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "vtest \"specta-vcl behind a shield\"\n\n\
+         server s0 {{\n\
+         \trxreq\n\
+         \ttxresp -hdr \"Connection: close\"\n\
+         }} -dispatch\n\n\
+         vinyl v2 -vcl {{\n\
+         \tbackend default {{ .host = \"${{s0_addr}}\"; .port = \"${{s0_port}}\"; }}\n\
+         \tinclude \"{include}\";\n\
+         \tsub vcl_recv {{\n\
+         \t\tcall specta_recv;\n\
+         \t\treturn (pass);\n\
+         \t}}\n\
+         \tsub vcl_backend_response {{\n\
+         \t\tset beresp.http.x-origin-url = bereq.url;\n\
+         \t}}\n\
+         }} -start\n\n\
+         vinyl v1 -vcl {{\n\
+         \tbackend default {{ .host = \"${{v2_addr}}\"; .port = \"${{v2_port}}\"; }}\n\
+         \tinclude \"{include}\";\n\
+         \tsub vcl_recv {{\n\
+         \t\tcall specta_recv;\n\
+         \t\treturn (pass);\n\
+         \t}}\n\
+         }} -start\n\n\
+         client c1 -connect ${{v1_sock}} {{"
     );
+    let printable = |text: &str| text.bytes().all(|byte| (0x21..=0x7e).contains(&byte));
+    for (index, url) in corpus.iter().take(400) {
+        let case = CASES
+            .get(*index)
+            .ok_or_else(|| format!("no case {index}"))?;
+        let expected = cases::expected(case, url, 4096, false);
+        if !printable(url) || !printable(&expected) {
+            continue;
+        }
+        let (url, expected) = (vtc_string(url), vtc_string(&expected));
+        let _ = writeln!(
+            out,
+            "\ttxreq -url \"{url}\" -hdr \"Host: {HOST}\"\n\trxresp\n\texpect resp.http.x-origin-url == \"{expected}\""
+        );
+    }
+    out.push_str("} -run\n");
+    Ok(out)
+}
 
+/// URLs at the size limits: Vinyl fails a request whose regex runs past
+/// `pcre2_match_limit` or `pcre2_depth_limit`, so the whole-URL scans (the
+/// guard and the signature check) must stay inside them however many
+/// segments the query has, with `max_url_len` raised as far as Vinyl's own
+/// request limits go.
+fn limits_vtc(vcl_path: &Path, max_len: usize) -> String {
+    let s3 = "/media/clip.mp4";
+    let page = "/page";
+    let fill = |prefix: String, segment: &str, tail: &str| {
+        let mut url = prefix;
+        while url.len() + segment.len() + tail.len() <= max_len {
+            url.push_str(segment);
+        }
+        url.push_str(tail);
+        url
+    };
+    let urls = [
+        // Every segment empty, the signature last.
+        fill(format!("{s3}?"), "&", "X-Amz-Signature=abc"),
+        fill(format!("{s3}?"), "a=1&", "X-Amz-Signature=abc"),
+        // No signature: the filter runs over every segment.
+        fill(format!("{s3}?"), "&", "versionId=1"),
+        fill(format!("{page}?"), "utm_source=x&", "cursor=1"),
+        // One byte past the bound: the guard refuses it.
+        fill(format!("{page}?"), "&", "cursor=1") + "2",
+    ];
+    let mut out = format!(
+        "vtest \"specta-vcl at the size limits\"\n\n\
+         vinyl v1 -arg \"-p http_req_size=131072 -p workspace_client=1m\" -vcl {{\n\
+         \tbackend default none;\n\
+         \tinclude \"{}\";\n\
+         \tsub vcl_recv {{\n\
+         \t\tcall specta_recv;\n\
+         \t\treturn (synth(200));\n\
+         \t}}\n\
+         \tsub vcl_synth {{\n\
+         \t\tset resp.body = req.url;\n\
+         \t\treturn (deliver);\n\
+         \t}}\n\
+         }} -start\n\n\
+         client c1 {{\n",
+        vcl_path.display()
+    );
+    for url in urls {
+        let case = CASES
+            .iter()
+            .find(|case| url.starts_with(&format!("{}?", case.path)));
+        let expected = case.map_or_else(
+            || url.clone(),
+            |case| cases::expected(case, &url, max_len, false),
+        );
+        let _ = writeln!(
+            out,
+            "\ttxreq -url \"{url}\" -hdr \"Host: {HOST}\"\n\trxresp\n\texpect resp.status == 200\n\texpect resp.body == \"{expected}\""
+        );
+    }
+    out.push_str("} -run\n");
+    out
+}
+
+fn scratch() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-vcl-vinyltest");
     fs::create_dir_all(&dir).expect("the scratch directory exists");
+    dir
+}
+
+#[test]
+fn vinyld_hands_on_the_urls_the_spec_expects() {
+    let Some(tree) = tree() else {
+        return;
+    };
+    let dir = scratch();
     let corpus = corpus();
     for sort in [false, true] {
         let vcl_path = dir.join(format!("specta-sort-{sort}.vcl"));
@@ -187,23 +297,41 @@ fn vinyld_hands_on_the_urls_the_spec_expects() {
         let vtc = vtc(&vcl_path, &corpus, sort).expect("the corpus keeps the invariant");
         let vtc_path = dir.join(format!("differential-sort-{sort}.vtc"));
         fs::write(&vtc_path, &vtc).expect("the VTC is written");
-
-        for params in [&[][..], &["-p", "pcre2_jit_compilation=off"][..]] {
-            // The corpus logs more than vinyltest's default 1M log buffer holds.
-            let output = Command::new(&vinyltest)
-                .args(["-i", "-q", "-b", "64M"])
-                .args(params)
-                .arg(&vtc_path)
-                .current_dir(&tree)
-                .output()
-                .expect("vinyltest runs");
-            assert!(
-                output.status.success(),
-                "vinyltest {params:?} failed on {}:\n{}{}",
-                vtc_path.display(),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+        run_vinyltest(&tree, &vtc_path);
     }
+}
+
+#[test]
+fn long_queries_stay_inside_vinyls_regex_limits() {
+    let Some(tree) = tree() else {
+        return;
+    };
+    let dir = scratch();
+    for max_len in [4096, 60_000] {
+        let vcl_path = dir.join(format!("specta-limits-{max_len}.vcl"));
+        let vcl = Vcl::default()
+            .max_url_len(max_len)
+            .route(Route::get("/page").query::<cases::Page>())
+            .route(Route::get("/media/{key}").profile(Profile::s3()))
+            .export()
+            .expect("the route table is valid");
+        fs::write(&vcl_path, vcl).expect("the VCL is written");
+        let vtc_path = dir.join(format!("limits-{max_len}.vtc"));
+        fs::write(&vtc_path, limits_vtc(&vcl_path, max_len)).expect("the VTC is written");
+        run_vinyltest(&tree, &vtc_path);
+    }
+}
+
+#[test]
+fn a_shield_in_front_of_the_origin_hands_on_the_same_url() {
+    let Some(tree) = tree() else {
+        return;
+    };
+    let dir = scratch();
+    let vcl_path = dir.join("specta-shield.vcl");
+    fs::write(&vcl_path, cases::vcl(false, Dialect::Vinyl)).expect("the VCL is written");
+    let vtc = shield_vtc(&vcl_path, &corpus()).expect("the corpus names known cases");
+    let vtc_path = dir.join("shield.vtc");
+    fs::write(&vtc_path, &vtc).expect("the VTC is written");
+    run_vinyltest(&tree, &vtc_path);
 }

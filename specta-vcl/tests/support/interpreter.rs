@@ -1,0 +1,229 @@
+//! Runs the VCL specta-vcl generates the way Vinyl would.
+//!
+//! The interpreter reads the generated text back (the guard, the route
+//! branches and each route's statements) and executes it with fancy-regex.
+//! Each URL byte becomes the `char` with the same value, so a pattern's
+//! `\xHH`, `.` and negated classes match bytes, as they do in PCRE2 without
+//! UTF mode. `regsub` and `regsuball` copy `VRE_sub` in Vinyl's
+//! `lib/libvinyl/vre.c`: groups up to `\9`, an unset group written as
+//! nothing, and each later match starting where the last one ended.
+
+use fancy_regex::Regex;
+
+/// A generated VCL file, parsed.
+pub struct Program {
+    guard: Regex,
+    host: Option<Regex>,
+    routes: Vec<RouteProgram>,
+}
+
+struct RouteProgram {
+    matcher: Regex,
+    steps: Vec<Step>,
+}
+
+enum Step {
+    Regsub { pattern: Regex, replacement: String },
+    Regsuball { pattern: Regex, replacement: String },
+}
+
+impl Program {
+    /// Parses VCL generated with the subroutine prefix `prefix`.
+    pub fn parse(vcl: &str, prefix: &str) -> Result<Self, String> {
+        let recv = block(vcl, &format!("sub {prefix}_recv {{"))?;
+        let guard = recv
+            .iter()
+            .find_map(|line| line.trim().strip_prefix("&& req.url ~ "))
+            .ok_or("no guard in the recv subroutine")?;
+        let host = recv
+            .iter()
+            .find_map(|line| line.trim().strip_prefix("&& req.http.host ~ "));
+
+        let mut routes = Vec::new();
+        for (index, line) in recv.iter().enumerate() {
+            let trimmed = line.trim();
+            let Some(condition) = trimmed
+                .strip_prefix("if (req.url ~ ")
+                .or_else(|| trimmed.strip_prefix("} elsif (req.url ~ "))
+            else {
+                continue;
+            };
+            let call = recv
+                .get(index + 1)
+                .and_then(|line| line.trim().strip_prefix("call "))
+                .and_then(|call| call.strip_suffix(';'))
+                .ok_or("a route branch does not call a subroutine")?;
+            let steps = block(vcl, &format!("sub {call} {{"))?
+                .iter()
+                .filter(|line| line.trim().starts_with("set req.url = "))
+                .map(|line| step(line.trim()))
+                .collect::<Result<Vec<_>, _>>()?;
+            routes.push(RouteProgram {
+                matcher: regex(long_string(condition)?)?,
+                steps,
+            });
+        }
+
+        Ok(Self {
+            guard: regex(long_string(guard)?)?,
+            host: host
+                .map(|host| long_string(host).and_then(regex))
+                .transpose()?,
+            routes,
+        })
+    }
+
+    /// The URL Vinyl would hand on after `call {prefix}_recv;`.
+    pub fn run(&self, method: &str, host: &str, url: &[u8]) -> Result<Vec<u8>, String> {
+        let mut text = to_chars(url);
+        let host_matches = match &self.host {
+            Some(pattern) => matches(pattern, &to_chars(host.as_bytes()))?,
+            None => true,
+        };
+        if (method == "GET" || method == "HEAD") && host_matches && matches(&self.guard, &text)? {
+            for route in &self.routes {
+                if matches(&route.matcher, &text)? {
+                    for step in &route.steps {
+                        text = match step {
+                            Step::Regsub {
+                                pattern,
+                                replacement,
+                            } => substitute(pattern, &text, replacement, false)?,
+                            Step::Regsuball {
+                                pattern,
+                                replacement,
+                            } => substitute(pattern, &text, replacement, true)?,
+                        };
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(text
+            .chars()
+            .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
+            .collect())
+    }
+}
+
+/// The lines between `header` and the `}` that closes it.
+fn block<'a>(vcl: &'a str, header: &str) -> Result<Vec<&'a str>, String> {
+    let mut lines = vcl.lines().skip_while(|line| *line != header);
+    if lines.next().is_none() {
+        return Err(format!("no `{header}`"));
+    }
+    Ok(lines.take_while(|line| *line != "}").collect())
+}
+
+/// The text of the `{"..."}` long string that starts `text`.
+fn long_string(text: &str) -> Result<&str, String> {
+    let rest = text
+        .strip_prefix("{\"")
+        .ok_or_else(|| format!("no long string at `{text}`"))?;
+    rest.find("\"}")
+        .and_then(|end| rest.get(..end))
+        .ok_or_else(|| format!("unterminated long string at `{text}`"))
+}
+
+fn step(line: &str) -> Result<Step, String> {
+    let (all, rest) = if let Some(rest) = line.strip_prefix("set req.url = regsuball(req.url, ") {
+        (true, rest)
+    } else if let Some(rest) = line.strip_prefix("set req.url = regsub(req.url, ") {
+        (false, rest)
+    } else {
+        return Err(format!("unknown statement `{line}`"));
+    };
+    let pattern = long_string(rest)?;
+    let replacement = rest
+        .get(pattern.len() + 4..)
+        .and_then(|tail| tail.strip_prefix(", \""))
+        .and_then(|tail| tail.strip_suffix("\");"))
+        .ok_or_else(|| format!("no replacement in `{line}`"))?
+        .to_string();
+    let pattern = regex(pattern)?;
+    Ok(if all {
+        Step::Regsuball {
+            pattern,
+            replacement,
+        }
+    } else {
+        Step::Regsub {
+            pattern,
+            replacement,
+        }
+    })
+}
+
+fn regex(pattern: &str) -> Result<Regex, String> {
+    Regex::new(pattern).map_err(|error| format!("`{pattern}`: {error}"))
+}
+
+fn to_chars(bytes: &[u8]) -> String {
+    bytes.iter().map(|&byte| char::from(byte)).collect()
+}
+
+fn matches(pattern: &Regex, text: &str) -> Result<bool, String> {
+    pattern
+        .is_match(text)
+        .map_err(|error| format!("matching `{text}`: {error}"))
+}
+
+/// `VRE_sub`: replaces the first match, or every match when `all` is set.
+fn substitute(pattern: &Regex, text: &str, replacement: &str, all: bool) -> Result<String, String> {
+    let mut out = String::new();
+    let mut offset = 0;
+    while let Some(captures) = pattern
+        .captures_from_pos(text, offset)
+        .map_err(|error| format!("matching `{text}`: {error}"))?
+    {
+        let whole = captures.get(0).ok_or("a match without group 0")?;
+        if whole.start() == whole.end() {
+            // Vinyl would accept an empty first match and skip later ones
+            // (PCRE2_NOTEMPTY); a generated pattern should match neither.
+            return Err(format!("empty match in `{text}` at {}", whole.start()));
+        }
+        out.push_str(
+            text.get(offset..whole.start())
+                .ok_or("a match before the offset")?,
+        );
+        expand(replacement, &captures, pattern.captures_len(), &mut out);
+        offset = whole.end();
+        if !all {
+            break;
+        }
+    }
+    out.push_str(text.get(offset..).ok_or("an offset past the end")?);
+    Ok(out)
+}
+
+/// Writes `replacement` with `\0` to `\9` filled in, as `VRE_sub` does: a
+/// group the pattern has but the match did not set is written as nothing, and
+/// a backslash before anything but a digit is dropped.
+fn expand(
+    replacement: &str,
+    captures: &fancy_regex::Captures<'_>,
+    groups: usize,
+    out: &mut String,
+) {
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' || chars.peek().is_none() {
+            out.push(c);
+            continue;
+        }
+        let Some(next) = chars.next() else {
+            break;
+        };
+        match next.to_digit(10) {
+            Some(group) => {
+                let group = group as usize;
+                if group < groups.min(10)
+                    && let Some(matched) = captures.get(group)
+                {
+                    out.push_str(matched.as_str());
+                }
+            }
+            None => out.push(next),
+        }
+    }
+}

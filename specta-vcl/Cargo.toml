@@ -29,3 +29,8 @@ thiserror = "2"
 [dev-dependencies]
 specta = { version = "=2.0.0-rc.29", path = "../specta", features = ["derive"] }
 serde = { version = "1.0.228", features = ["derive"] }
+fancy-regex = "0.18"
+http = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde_html_form = "0.2"
+serde_urlencoded = "0.7"

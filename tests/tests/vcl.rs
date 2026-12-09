@@ -59,6 +59,19 @@ fn host_and_empty_query() {
     insta::assert_snapshot!("vcl-host-and-empty-query", vcl);
 }
 
+/// Sorting applies to `/page`, whose keys each take one value, and skips
+/// `/items`, whose `tag` is a list that can depend on order.
+#[test]
+fn sorted_params() {
+    let vcl = Vcl::default()
+        .sort_params(true)
+        .route(Route::get("/page").query::<Page>())
+        .route(Route::get("/items").query::<Paged<TagFilter>>())
+        .export()
+        .expect("the route table is valid");
+    insta::assert_snapshot!("vcl-sorted-params", vcl);
+}
+
 #[test]
 fn no_filtered_route() {
     let vcl = Vcl::default()

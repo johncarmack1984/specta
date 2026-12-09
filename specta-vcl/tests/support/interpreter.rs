@@ -7,6 +7,10 @@
 //! UTF mode. `regsub` and `regsuball` copy `VRE_sub` in Vinyl's
 //! `lib/libvinyl/vre.c`: groups up to `\9`, an unset group written as
 //! nothing, and each later match starting where the last one ended.
+//! `std.querysort` copies `vmod/vmod_std_querysort.c`, with a stable sort
+//! where Vinyl's `qsort` may order equal parameters either way.
+
+use std::cmp::Ordering;
 
 use fancy_regex::Regex;
 
@@ -25,6 +29,7 @@ struct RouteProgram {
 enum Step {
     Regsub { pattern: Regex, replacement: String },
     Regsuball { pattern: Regex, replacement: String },
+    Querysort,
 }
 
 impl Program {
@@ -93,6 +98,7 @@ impl Program {
                                 pattern,
                                 replacement,
                             } => substitute(pattern, &text, replacement, true)?,
+                            Step::Querysort => querysort(&text),
                         };
                     }
                     break;
@@ -126,6 +132,9 @@ fn long_string(text: &str) -> Result<&str, String> {
 }
 
 fn step(line: &str) -> Result<Step, String> {
+    if line == "set req.url = std.querysort(req.url);" {
+        return Ok(Step::Querysort);
+    }
     let (all, rest) = if let Some(rest) = line.strip_prefix("set req.url = regsuball(req.url, ") {
         (true, rest)
     } else if let Some(rest) = line.strip_prefix("set req.url = regsub(req.url, ") {
@@ -226,4 +235,28 @@ fn expand(
             None => out.push(next),
         }
     }
+}
+
+/// `std.querysort`: a URL without a `?`, or without a `&` after it, comes
+/// back as it was; otherwise the non-empty parameters are sorted by
+/// `vmod_std_querysort.c`'s comparator and joined with `&`.
+fn querysort(text: &str) -> String {
+    let Some((path, query)) = text.split_once('?') else {
+        return text.to_string();
+    };
+    if !query.contains('&') {
+        return text.to_string();
+    }
+    let mut params: Vec<&str> = query.split('&').filter(|param| !param.is_empty()).collect();
+    params.sort_by(|a, b| compare_params(a, b));
+    format!("{path}?{}", params.join("&"))
+}
+
+/// The comparator: bytes up to the shorter parameter, so one that is a prefix
+/// of the other compares equal.
+fn compare_params(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .zip(b.bytes())
+        .find(|(x, y)| x != y)
+        .map_or(Ordering::Equal, |(x, y)| x.cmp(&y))
 }

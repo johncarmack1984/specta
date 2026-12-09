@@ -10,6 +10,7 @@ pub struct Vcl {
     host: Option<String>,
     max_url_len: usize,
     strip_empty_query: bool,
+    sort_params: bool,
     sub_prefix: Cow<'static, str>,
     header: Option<Cow<'static, str>>,
 }
@@ -21,6 +22,7 @@ impl Default for Vcl {
             host: None,
             max_url_len: 4096,
             strip_empty_query: false,
+            sort_params: false,
             sub_prefix: Cow::Borrowed("specta"),
             header: None,
         }
@@ -65,6 +67,24 @@ impl Vcl {
         self
     }
 
+    /// Sorts each route's kept parameters with `std.querysort`, so URLs that
+    /// list the same parameters in another order share a cache object. Off
+    /// by default.
+    ///
+    /// Only a route whose every key takes a single value is sorted, since a
+    /// list filled from repeated keys, or a value of unknown shape, can depend
+    /// on order. A query that deserializes still gives the same value, but a
+    /// query with more than one invalid parameter can get a different error
+    /// message, because serde reports the first one it reads. `std.querysort`
+    /// may order a parameter that is a prefix of another (`a=1`, `a=12`)
+    /// either way, which costs only hit rate. Sorting needs a pointer per
+    /// parameter in Vinyl's workspace; lower [`max_url_len`](Self::max_url_len)
+    /// if you shrink `workspace_client`.
+    pub fn sort_params(mut self, sort: bool) -> Self {
+        self.sort_params = sort;
+        self
+    }
+
     /// Names the generated subroutines `{prefix}_recv` and
     /// `{prefix}_route_N`. The default prefix is `specta`.
     pub fn sub_prefix(mut self, prefix: impl Into<Cow<'static, str>>) -> Self {
@@ -88,6 +108,7 @@ impl Vcl {
                 host: self.host.as_deref(),
                 max_url_len: self.max_url_len,
                 strip_empty_query: self.strip_empty_query,
+                sort_params: self.sort_params,
                 header: self.header.as_deref(),
             },
             &plans,

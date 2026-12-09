@@ -13,7 +13,15 @@ pub(crate) struct Settings<'a> {
     pub(crate) host: Option<&'a str>,
     pub(crate) max_url_len: usize,
     pub(crate) strip_empty_query: bool,
+    pub(crate) sort_params: bool,
     pub(crate) header: Option<&'a str>,
+}
+
+impl Settings<'_> {
+    /// Whether the route's kept parameters are sorted.
+    fn sorts(&self, filter: &Filter) -> bool {
+        self.sort_params && filter.single_valued
+    }
 }
 
 pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String {
@@ -60,6 +68,12 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
         })
         .collect();
 
+    if filtered.iter().any(|(_, filter)| settings.sorts(filter)) {
+        // Vinyl accepts a module imported again exactly as before, so this
+        // is safe when the main VCL imports std too.
+        out.push_str("\nimport std;\n");
+    }
+
     let _ = writeln!(out, "\nsub {prefix}_recv {{");
     if filtered.is_empty() {
         out.push_str("    # No route is filtered.\n");
@@ -91,9 +105,14 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
 
     for (index, (plan, filter)) in filtered.iter().enumerate() {
         let names: Vec<_> = filter.names.iter().map(String::as_str).collect();
+        let order = match (settings.sort_params, settings.sorts(filter)) {
+            (true, true) => "\n# Sorts them with std.querysort.",
+            (true, false) => "\n# Not sorted: a key can take more than one value.",
+            (false, _) => "",
+        };
         let _ = writeln!(
             out,
-            "\n# GET {}\n# Keeps {} (read by {})\nsub {prefix}_route_{index} {{",
+            "\n# GET {}\n# Keeps {} (read by {}){order}\nsub {prefix}_route_{index} {{",
             comment(plan.path),
             comment(&names.join(", ")),
             comment(&filter.types.join(", ")),
@@ -110,6 +129,9 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
             regex::LEADING_AMPERSAND,
             regex::KEEP_FIRST_GROUP
         );
+        if settings.sorts(filter) {
+            out.push_str("    set req.url = std.querysort(req.url);\n");
+        }
         if settings.strip_empty_query {
             let _ = writeln!(
                 out,

@@ -1,14 +1,16 @@
 //! Runs the generated VCL in Vinyl Cache and checks each URL it hands on.
 //!
-//! Set `SPECTA_VINYL_TREE` to a built `vinyl-cache` source tree. The test
-//! writes the generated VCL and a `.vtc` file that sends a corpus of URLs
-//! through it, then runs the tree's `vinyltest` twice, the second time with
-//! the PCRE2 JIT off. Without the variable the test reports that it skipped.
+//! Set `SPECTA_VINYL_TREE` to a built `vinyl-cache` source tree. For the VCL
+//! with sorting off and then on, the test writes it and a `.vtc` file that
+//! sends a corpus of URLs through it, then runs the tree's `vinyltest` twice,
+//! the second time with the PCRE2 JIT off. Without the variable the test
+//! reports that it skipped.
 
 #[path = "support/cases.rs"]
 mod cases;
 
 use std::{
+    cmp::Ordering,
     fmt::Write as _,
     fs,
     path::{Path, PathBuf},
@@ -20,7 +22,7 @@ use proptest::{
     test_runner::{Config, RngAlgorithm, TestRng, TestRunner},
 };
 
-use cases::{CASES, HOST};
+use cases::{CASES, Errors, HOST};
 
 const SEED: [u8; 32] = *b"specta-vcl in vinyld, same seed!";
 const SAMPLES: usize = 1500;
@@ -55,6 +57,21 @@ fn corpus() -> Vec<(usize, String)> {
     urls
 }
 
+/// Whether `std.querysort` may order two different parameters of `url`
+/// either way, which `qsort` leaves to the platform.
+fn has_ties(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let params: Vec<&str> = query.split('&').filter(|param| !param.is_empty()).collect();
+    params.iter().enumerate().any(|(index, a)| {
+        params
+            .iter()
+            .skip(index + 1)
+            .any(|b| a != b && cases::compare_params(a, b) == Ordering::Equal)
+    })
+}
+
 /// `text` as a VTC string body: `"` and `\` escaped, `$` hidden from macro
 /// expansion, and every byte outside printable ASCII written as `\xHH`.
 fn vtc_string(text: &str) -> String {
@@ -73,12 +90,16 @@ fn vtc_string(text: &str) -> String {
     out
 }
 
-fn vtc(vcl_path: &Path, corpus: &[(usize, String)]) -> String {
+fn vtc(vcl_path: &Path, corpus: &[(usize, String)], sort: bool) -> Result<String, String> {
+    // With sorting on, the generated file imports std, and importing it here
+    // as well must be accepted.
+    let import = if sort { "\timport std;\n" } else { "" };
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "vtest \"specta-vcl differential\"\n\n\
+        "vtest \"specta-vcl differential, sort {sort}\"\n\n\
          vinyl v1 -vcl {{\n\
+         {import}\
          \tbackend default none;\n\
          \tinclude \"{}\";\n\
          \tsub vcl_recv {{\n\
@@ -95,14 +116,17 @@ fn vtc(vcl_path: &Path, corpus: &[(usize, String)]) -> String {
         vcl_path.display()
     );
 
+    let errors = if sort { Errors::Kind } else { Errors::Exact };
     for (position, (index, url)) in corpus.iter().enumerate() {
-        let case = CASES.get(*index).expect("the corpus names a case");
-        let expected = cases::expected(case, url, 4096);
-        if let Err(error) = cases::same_origin(case, url, &expected) {
-            out.clear();
-            let _ = write!(out, "corpus URL {url} breaks the invariant: {error}");
-            return out;
+        let case = CASES
+            .get(*index)
+            .ok_or_else(|| format!("no case {index}"))?;
+        let expected = cases::expected(case, url, 4096, sort);
+        if sort && has_ties(&expected) {
+            continue;
         }
+        cases::same_origin(case, url, &expected, errors)
+            .map_err(|error| format!("corpus URL {url} breaks the invariant: {error}"))?;
         let (url, expected) = (vtc_string(url), vtc_string(&expected));
         let _ = writeln!(
             out,
@@ -118,23 +142,27 @@ fn vtc(vcl_path: &Path, corpus: &[(usize, String)]) -> String {
         }
     }
 
-    // Headers that nearly fill the request size limit leave the two URL
-    // copies room in the workspace. Each stays under `http_req_hdr_len`.
+    // Headers that nearly fill the request size limit leave the URL copies,
+    // and querysort's pointer per parameter, room in the workspace. Each
+    // header stays under `http_req_hdr_len`.
     if let Some(case) = CASES.first() {
-        let mut url = format!("{}?cursor=x&utm_source=", case.path);
-        url.push_str(&"j".repeat(4096_usize.saturating_sub(url.len())));
-        let expected = format!("{}?cursor=x", case.path);
         let filler = "b".repeat(6_500);
         let headers: String = (1..=4)
             .map(|n| format!(" -hdr \"x-big-{n}: {filler}\""))
             .collect();
-        let _ = writeln!(
-            out,
-            "\ttxreq -url \"{url}\" -hdr \"Host: {HOST}\"{headers}\n\trxresp\n\texpect resp.status == 200\n\texpect resp.body == \"{expected}\""
-        );
+        let mut long = format!("{}?cursor=x&utm_source=", case.path);
+        long.push_str(&"j".repeat(4096_usize.saturating_sub(long.len())));
+        let many = format!("{}?{}", case.path, "limit=1&".repeat(500));
+        for url in [long, many] {
+            let expected = cases::expected(case, &url, 4096, sort);
+            let _ = writeln!(
+                out,
+                "\ttxreq -url \"{url}\" -hdr \"Host: {HOST}\"{headers}\n\trxresp\n\texpect resp.status == 200\n\texpect resp.body == \"{expected}\""
+            );
+        }
     }
     out.push_str("} -run\n");
-    out
+    Ok(out)
 }
 
 #[test]
@@ -152,28 +180,30 @@ fn vinyld_hands_on_the_urls_the_spec_expects() {
 
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("specta-vcl-vinyltest");
     fs::create_dir_all(&dir).expect("the scratch directory exists");
-    let vcl_path = dir.join("specta.vcl");
-    fs::write(&vcl_path, cases::vcl()).expect("the VCL is written");
-    let vtc = vtc(&vcl_path, &corpus());
-    assert!(vtc.starts_with("vtest"), "{vtc}");
-    let vtc_path = dir.join("differential.vtc");
-    fs::write(&vtc_path, &vtc).expect("the VTC is written");
+    let corpus = corpus();
+    for sort in [false, true] {
+        let vcl_path = dir.join(format!("specta-sort-{sort}.vcl"));
+        fs::write(&vcl_path, cases::vcl(sort)).expect("the VCL is written");
+        let vtc = vtc(&vcl_path, &corpus, sort).expect("the corpus keeps the invariant");
+        let vtc_path = dir.join(format!("differential-sort-{sort}.vtc"));
+        fs::write(&vtc_path, &vtc).expect("the VTC is written");
 
-    for params in [&[][..], &["-p", "pcre2_jit_compilation=off"][..]] {
-        // The corpus logs more than vinyltest's default 1M log buffer holds.
-        let output = Command::new(&vinyltest)
-            .args(["-i", "-q", "-b", "64M"])
-            .args(params)
-            .arg(&vtc_path)
-            .current_dir(&tree)
-            .output()
-            .expect("vinyltest runs");
-        assert!(
-            output.status.success(),
-            "vinyltest {params:?} failed on {}:\n{}{}",
-            vtc_path.display(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for params in [&[][..], &["-p", "pcre2_jit_compilation=off"][..]] {
+            // The corpus logs more than vinyltest's default 1M log buffer holds.
+            let output = Command::new(&vinyltest)
+                .args(["-i", "-q", "-b", "64M"])
+                .args(params)
+                .arg(&vtc_path)
+                .current_dir(&tree)
+                .output()
+                .expect("vinyltest runs");
+            assert!(
+                output.status.success(),
+                "vinyltest {params:?} failed on {}:\n{}{}",
+                vtc_path.display(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! The routes and URLs the tests run through the generated VCL.
 
-use std::fmt::Debug;
+use std::{cmp::Ordering, fmt::Debug};
 
 use proptest::{collection::vec, prelude::*, sample::select};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -107,15 +107,28 @@ pub struct Case {
     pub path: &'static str,
     /// Every key the route's type reads, aliases included.
     pub names: &'static [&'static str],
+    /// Whether every key takes a single value, so the route is sorted when
+    /// sorting is on.
+    pub sortable: bool,
     /// Whether the route's type deserializes two queries the same way.
-    pub compare: fn(Option<&str>, Option<&str>) -> Result<(), String>,
+    pub compare: fn(Option<&str>, Option<&str>, Errors) -> Result<(), String>,
+}
+
+/// How closely two failed deserializations must agree.
+#[derive(Debug, Clone, Copy)]
+pub enum Errors {
+    /// The same message: the order of the kept parameters is unchanged.
+    Exact,
+    /// Both fail: sorting can change which bad parameter serde reports first.
+    Kind,
 }
 
 /// Deserializes both queries as `T` with each format axum offers and
-/// compares the results, errors included.
+/// compares the results.
 fn compare<T: DeserializeOwned + Debug + PartialEq>(
     before: Option<&str>,
     after: Option<&str>,
+    errors: Errors,
 ) -> Result<(), String> {
     let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
     let urlencoded =
@@ -127,7 +140,13 @@ fn compare<T: DeserializeOwned + Debug + PartialEq>(
         ("serde_html_form", html_form(before), html_form(after)),
     ];
     for (format, before, after) in checks {
-        if before != after {
+        let same = match (errors, &before, &after) {
+            (_, Ok(before), Ok(after)) => before == after,
+            (Errors::Exact, Err(before), Err(after)) => before == after,
+            (Errors::Kind, Err(_), Err(_)) => true,
+            _ => false,
+        };
+        if !same {
             return Err(format!("{format}: {before:?} became {after:?}"));
         }
     }
@@ -139,38 +158,46 @@ pub const CASES: &[Case] = &[
     Case {
         path: "/page",
         names: &["sort", "cursor", "cursorName", "limit", "initial"],
+        sortable: true,
         compare: compare::<Page>,
     },
     Case {
         path: "/search",
         names: &["q", "page", "p", "pg"],
+        sortable: true,
         compare: compare::<Search>,
     },
     Case {
         path: "/tags",
         names: &["tag", "kind"],
+        sortable: false,
         compare: compare::<Tags>,
     },
     Case {
         path: "/outer",
         names: &["a", "b", "c.d"],
+        sortable: true,
         compare: compare::<Outer>,
     },
     Case {
         path: "/live/main/playlist.m3u8",
         names: &["_HLS_msn", "_HLS_part", "_HLS_skip"],
+        sortable: true,
         compare: compare::<Reload>,
     },
     Case {
         path: "/odd",
         names: &["a.b", "x y", "café", "p=q"],
+        sortable: true,
         compare: compare::<Odd>,
     },
 ];
 
-/// The VCL for every route in [`CASES`].
-pub fn vcl() -> String {
+/// The VCL for every route in [`CASES`], sorting kept parameters when `sort`
+/// is set.
+pub fn vcl(sort: bool) -> String {
     Vcl::default()
+        .sort_params(sort)
         .route(Route::get("/page").query::<Page>())
         .route(Route::get("/search").query::<Search>())
         .route(Route::get("/tags").query::<Tags>())
@@ -265,8 +292,9 @@ pub fn urls() -> impl Strategy<Value = (usize, String)> {
 
 /// The URL the generated VCL should produce for a GET to `url` on `case`:
 /// the path, its `?`, and the segments whose key the route reads or holds
-/// `%` or `+`, in order. A URL the guard refuses comes back unchanged.
-pub fn expected(case: &Case, url: &str, max_len: usize) -> String {
+/// `%` or `+`, in order, or sorted when `sort` is set and the route is
+/// sortable. A URL the guard refuses comes back unchanged.
+pub fn expected(case: &Case, url: &str, max_len: usize, sort: bool) -> String {
     let Some(query) = url
         .strip_prefix(case.path)
         .and_then(|rest| rest.strip_prefix('?'))
@@ -281,27 +309,40 @@ pub fn expected(case: &Case, url: &str, max_len: usize) -> String {
     if !admitted {
         return url.to_string();
     }
-    let kept: Vec<&str> = query
+    let mut kept: Vec<&str> = query
         .split('&')
         .filter(|segment| {
             let key = segment.split('=').next().unwrap_or_default();
             !segment.is_empty() && (case.names.contains(&key) || key.contains(['%', '+']))
         })
         .collect();
+    if sort && case.sortable {
+        kept.sort_by(|a, b| compare_params(a, b));
+    }
     format!("{}?{}", case.path, kept.join("&"))
+}
+
+/// `std.querysort`'s order: bytes up to the shorter parameter, so one that is
+/// a prefix of the other compares equal and may come out either way.
+pub fn compare_params(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .zip(b.bytes())
+        .find(|(x, y)| x != y)
+        .map_or(Ordering::Equal, |(x, y)| x.cmp(&y))
 }
 
 /// Whether the origin reads `after` the way it reads `before`: hyper accepts
 /// both or neither, both have a query or neither does, and the route's type
-/// deserializes both queries to the same value or the same error.
-pub fn same_origin(case: &Case, before: &str, after: &str) -> Result<(), String> {
+/// deserializes both queries to the same value, or fails on both as closely
+/// as `errors` asks.
+pub fn same_origin(case: &Case, before: &str, after: &str, errors: Errors) -> Result<(), String> {
     match (http::Uri::try_from(before), http::Uri::try_from(after)) {
         (Err(_), Err(_)) => Ok(()),
         (Ok(before), Ok(after)) => {
             if before.query().is_some() != after.query().is_some() {
                 return Err("the query appeared or disappeared".to_string());
             }
-            (case.compare)(before.query(), after.query())
+            (case.compare)(before.query(), after.query(), errors)
         }
         (before, after) => Err(format!(
             "hyper accepted {} before and {} after",

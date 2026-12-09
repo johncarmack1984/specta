@@ -5,7 +5,7 @@ use std::{cmp::Ordering, fmt::Debug};
 use proptest::{collection::vec, prelude::*, sample::select};
 use serde::{Deserialize, de::DeserializeOwned};
 use specta::Type;
-use specta_vcl::{Route, Vcl};
+use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Vcl};
 
 /// The host every test request is sent to.
 pub const HOST: &str = "example.com";
@@ -105,12 +105,16 @@ pub struct Odd {
 pub struct Case {
     /// The URL path requests use.
     pub path: &'static str,
-    /// Every key the route's type reads, aliases included.
+    /// Every key the route's origin reads, aliases included.
     pub names: &'static [&'static str],
+    /// Whether the origin matches keys without regard to ASCII case.
+    pub ignore_case: bool,
+    /// Keys whose presence leaves the URL alone, such as a signature.
+    pub passthrough: &'static [&'static str],
     /// Whether every key takes a single value, so the route is sorted when
     /// sorting is on.
     pub sortable: bool,
-    /// Whether the route's type deserializes two queries the same way.
+    /// Whether the origin reads two queries the same way.
     pub compare: fn(Option<&str>, Option<&str>, Errors) -> Result<(), String>,
 }
 
@@ -153,50 +157,258 @@ fn compare<T: DeserializeOwned + Debug + PartialEq>(
     Ok(())
 }
 
+/// Every parameter S3 or MinIO may act on: the names in botocore's S3 model,
+/// MinIO's additions, the SDKs' `x-id`, and the presigned-URL parameters.
+const S3_KEYS: &[&str] = &[
+    "abac",
+    "accelerate",
+    "acl",
+    "analytics",
+    "annotation",
+    "annotation-prefix",
+    "annotationName",
+    "attributes",
+    "bucket-region",
+    "continuation-token",
+    "cors",
+    "default-storage-class",
+    "delete",
+    "delimiter",
+    "encoding-type",
+    "encryption",
+    "fetch-owner",
+    "id",
+    "intelligent-tiering",
+    "inventory",
+    "key-marker",
+    "legal-hold",
+    "lifecycle",
+    "list-type",
+    "location",
+    "logging",
+    "marker",
+    "max-annotation-results",
+    "max-buckets",
+    "max-directory-buckets",
+    "max-keys",
+    "max-parts",
+    "max-uploads",
+    "metadataAnnotationTable",
+    "metadataConfiguration",
+    "metadataInventoryTable",
+    "metadataJournalTable",
+    "metadataTable",
+    "metrics",
+    "notification",
+    "object-lock",
+    "ownershipControls",
+    "part",
+    "part-number-marker",
+    "partNumber",
+    "policy",
+    "policyStatus",
+    "prefix",
+    "publicAccessBlock",
+    "renameObject",
+    "replication",
+    "requestPayment",
+    "response-cache-control",
+    "response-content-disposition",
+    "response-content-encoding",
+    "response-content-language",
+    "response-content-type",
+    "response-expires",
+    "restore",
+    "retention",
+    "select",
+    "select-type",
+    "session",
+    "start-after",
+    "tagging",
+    "torrent",
+    "upload-id-marker",
+    "uploadId",
+    "uploads",
+    "version-id-marker",
+    "versionId",
+    "versioning",
+    "versions",
+    "website",
+    "events",
+    "lambdaArn",
+    "replication-check",
+    "replication-metrics",
+    "replication-reset",
+    "replication-reset-status",
+    "x-id",
+    "X-Amz-Algorithm",
+    "X-Amz-Credential",
+    "X-Amz-Date",
+    "X-Amz-Expires",
+    "X-Amz-SignedHeaders",
+    "X-Amz-Signature",
+    "X-Amz-Security-Token",
+    "AWSAccessKeyId",
+    "Signature",
+    "Expires",
+];
+
+/// The parameters of a presigned URL, whose signature covers the whole query.
+const S3_PRESIGNED: &[&str] = &[
+    "X-Amz-Algorithm",
+    "X-Amz-Credential",
+    "X-Amz-Date",
+    "X-Amz-Expires",
+    "X-Amz-SignedHeaders",
+    "X-Amz-Signature",
+    "X-Amz-Security-Token",
+    "AWSAccessKeyId",
+    "Signature",
+    "Expires",
+];
+
+/// The query strings the test CloudFront policies forward: `v` from the cache
+/// policy, `w` from the origin request policy, and the signed-URL parameters.
+const CLOUDFRONT_KEYS: &[&str] = &["v", "w", "Expires", "Signature", "Key-Pair-Id", "Policy"];
+
+/// The parameters of a CloudFront signed URL.
+const CLOUDFRONT_SIGNATURE: &[&str] = &["Expires", "Signature", "Key-Pair-Id", "Policy"];
+
+/// The decoded `(key, value)` pairs of a query, in order.
+fn pairs(query: Option<&str>) -> Vec<(String, String)> {
+    serde_urlencoded::from_str(query.unwrap_or_default()).unwrap_or_default()
+}
+
+/// How an origin that may check a signature over the query reads it: when
+/// either query carries one of `signature` (decoded, in any case), any change
+/// to the query can break or change the check, so the queries must match
+/// exactly; otherwise the origin acts only on the pairs `reads` accepts, in
+/// order.
+fn compare_signed(
+    before: Option<&str>,
+    after: Option<&str>,
+    signature: &[&str],
+    reads: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let signed = |query: Option<&str>| {
+        pairs(query)
+            .iter()
+            .any(|(key, _)| signature.iter().any(|name| name.eq_ignore_ascii_case(key)))
+    };
+    if signed(before) || signed(after) {
+        return if before == after {
+            Ok(())
+        } else {
+            Err(format!(
+                "a signed query changed: {before:?} became {after:?}"
+            ))
+        };
+    }
+    let read = |query: Option<&str>| {
+        pairs(query)
+            .into_iter()
+            .filter(|(key, _)| reads(key))
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (read(before), read(after));
+    if before == after {
+        Ok(())
+    } else {
+        Err(format!(
+            "the pairs the origin reads changed: {before:?} became {after:?}"
+        ))
+    }
+}
+
+/// Amazon S3: it acts on its own parameters, in any case, and ignores the
+/// rest unless the query is presigned.
+fn compare_s3(before: Option<&str>, after: Option<&str>, _: Errors) -> Result<(), String> {
+    compare_signed(before, after, S3_PRESIGNED, |key| {
+        S3_KEYS.iter().any(|name| name.eq_ignore_ascii_case(key))
+    })
+}
+
+/// A CloudFront distribution whose policy allowlists [`CLOUDFRONT_KEYS`] and
+/// checks signed URLs.
+fn compare_cloudfront(before: Option<&str>, after: Option<&str>, _: Errors) -> Result<(), String> {
+    compare_signed(before, after, CLOUDFRONT_SIGNATURE, |key| {
+        CLOUDFRONT_KEYS.contains(&key)
+    })
+}
+
 /// The routes, with a concrete path for the templated one.
 pub const CASES: &[Case] = &[
     Case {
         path: "/page",
         names: &["sort", "cursor", "cursorName", "limit", "initial"],
+        ignore_case: false,
+        passthrough: &[],
         sortable: true,
         compare: compare::<Page>,
     },
     Case {
         path: "/search",
         names: &["q", "page", "p", "pg"],
+        ignore_case: false,
+        passthrough: &[],
         sortable: true,
         compare: compare::<Search>,
     },
     Case {
         path: "/tags",
         names: &["tag", "kind"],
+        ignore_case: false,
+        passthrough: &[],
         sortable: false,
         compare: compare::<Tags>,
     },
     Case {
         path: "/outer",
         names: &["a", "b", "c.d"],
+        ignore_case: false,
+        passthrough: &[],
         sortable: true,
         compare: compare::<Outer>,
     },
     Case {
         path: "/live/main/playlist.m3u8",
         names: &["_HLS_msn", "_HLS_part", "_HLS_skip"],
+        ignore_case: false,
+        passthrough: &[],
         sortable: true,
         compare: compare::<Reload>,
     },
     Case {
         path: "/odd",
         names: &["a.b", "x y", "café", "p=q"],
+        ignore_case: false,
+        passthrough: &[],
         sortable: true,
         compare: compare::<Odd>,
     },
+    Case {
+        path: "/media/clip.mp4",
+        names: S3_KEYS,
+        ignore_case: true,
+        passthrough: S3_PRESIGNED,
+        sortable: false,
+        compare: compare_s3,
+    },
+    Case {
+        path: "/cdn/app.js",
+        names: CLOUDFRONT_KEYS,
+        ignore_case: false,
+        passthrough: CLOUDFRONT_SIGNATURE,
+        sortable: false,
+        compare: compare_cloudfront,
+    },
 ];
 
-/// The VCL for every route in [`CASES`], sorting kept parameters when `sort`
-/// is set.
-pub fn vcl(sort: bool) -> String {
+/// The VCL for every route in [`CASES`] in `dialect`, sorting kept parameters
+/// when `sort` is set.
+pub fn vcl(sort: bool, dialect: Dialect) -> String {
     Vcl::default()
+        .dialect(dialect)
         .sort_params(sort)
         .route(Route::get("/page").query::<Page>())
         .route(Route::get("/search").query::<Search>())
@@ -204,6 +416,12 @@ pub fn vcl(sort: bool) -> String {
         .route(Route::get("/outer").query::<Outer>())
         .route(Route::get("/live/{stream}/playlist.m3u8").query::<Reload>())
         .route(Route::get("/odd").query::<Odd>())
+        .route(Route::get("/media/{key}").profile(Profile::s3()))
+        .route(Route::get("/cdn/{key}").profile(Profile::cloudfront(
+            CloudFrontQueryStrings::Allowlist(vec!["v".to_string()]),
+            CloudFrontQueryStrings::Allowlist(vec!["w".to_string()]),
+            true,
+        )))
         .export()
         .expect("the route table is valid")
 }
@@ -258,6 +476,8 @@ fn segment(names: &'static [&'static str]) -> impl Strategy<Value = String> {
         4 => select(names).prop_map(str::to_string),
         3 => select(JUNK).prop_map(str::to_string),
         2 => select(names).prop_flat_map(encoded),
+        1 => select(names).prop_map(str::to_uppercase),
+        1 => select(names).prop_map(str::to_lowercase),
     ];
     (key, select(VALUES)).prop_map(|(key, value)| format!("{key}{value}"))
 }
@@ -306,20 +526,50 @@ pub fn expected(case: &Case, url: &str, max_len: usize, sort: bool) -> String {
         && query
             .bytes()
             .all(|byte| matches!(byte, 0x21 | 0x24..=0x3b | 0x3d | 0x3f..=0x7e));
-    if !admitted {
+    if !admitted || passes_through(case, query) {
         return url.to_string();
     }
+    let reads = |key: &str| {
+        case.names.iter().any(|name| {
+            if case.ignore_case {
+                name.eq_ignore_ascii_case(key)
+            } else {
+                *name == key
+            }
+        })
+    };
     let mut kept: Vec<&str> = query
         .split('&')
         .filter(|segment| {
             let key = segment.split('=').next().unwrap_or_default();
-            !segment.is_empty() && (case.names.contains(&key) || key.contains(['%', '+']))
+            !segment.is_empty() && (reads(key) || key.contains(['%', '+']))
         })
         .collect();
     if sort && case.sortable {
         kept.sort_by(|a, b| compare_params(a, b));
     }
     format!("{}?{}", case.path, kept.join("&"))
+}
+
+/// Whether the route leaves `query` alone because it may carry one of the
+/// case's passthrough keys: one of them, in any case, right after a `?` or
+/// `&`, or any key there holding `%` or `+`, which could decode to one.
+fn passes_through(case: &Case, query: &str) -> bool {
+    if case.passthrough.is_empty() {
+        return false;
+    }
+    let starts =
+        std::iter::once(0).chain(query.match_indices(['?', '&']).map(|(index, _)| index + 1));
+    starts.into_iter().any(|start| {
+        let rest = query.get(start..).unwrap_or_default();
+        let named = case.passthrough.iter().any(|name| {
+            rest.get(..name.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(name))
+                && matches!(rest.as_bytes().get(name.len()), None | Some(b'=' | b'&'))
+        });
+        let key = rest.split(['=', '&']).next().unwrap_or_default();
+        named || key.contains(['%', '+'])
+    })
 }
 
 /// `std.querysort`'s order: bytes up to the shorter parameter, so one that is
@@ -332,10 +582,12 @@ pub fn compare_params(a: &str, b: &str) -> Ordering {
 }
 
 /// Whether the origin reads `after` the way it reads `before`: hyper accepts
-/// both or neither, both have a query or neither does, and the route's type
-/// deserializes both queries to the same value, or fails on both as closely
-/// as `errors` asks.
-pub fn same_origin(case: &Case, before: &str, after: &str, errors: Errors) -> Result<(), String> {
+/// both or neither, both have a query or neither does, and the route's origin
+/// reads both queries the same way. When the VCL `sorted` the parameters, two
+/// failed deserializations need only both fail, since sorting can change
+/// which bad parameter serde reports first.
+pub fn same_origin(case: &Case, before: &str, after: &str, sorted: bool) -> Result<(), String> {
+    let errors = if sorted { Errors::Kind } else { Errors::Exact };
     match (http::Uri::try_from(before), http::Uri::try_from(after)) {
         (Err(_), Err(_)) => Ok(()),
         (Ok(before), Ok(after)) => {

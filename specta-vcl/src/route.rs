@@ -3,16 +3,19 @@ use std::borrow::Cow;
 use serde::de::DeserializeOwned;
 use specta::{Type, Types, datatype::DataType};
 
-use crate::probe::{self, Probed};
+use crate::{
+    Profile,
+    probe::{self, Probed},
+};
 
-/// A GET route and the query types its handler deserializes.
+/// A GET route and the origins whose reads decide its kept query keys.
 ///
-/// HEAD requests are filtered too: axum's `get()` serves them, and Vinyl
-/// stores GET and HEAD under one cache object.
+/// HEAD requests are filtered too: axum's `get()` serves them, Vinyl stores
+/// GET and HEAD under one cache object, and Fastly does the same.
 #[derive(Debug, Clone)]
 pub struct Route {
     pub(crate) path: Cow<'static, str>,
-    pub(crate) queries: Vec<QueryType>,
+    pub(crate) profiles: Vec<Profile>,
     pub(crate) untouched: bool,
 }
 
@@ -22,6 +25,16 @@ pub(crate) struct QueryType {
     pub(crate) type_name: &'static str,
     pub(crate) definition: fn(&mut Types) -> DataType,
     pub(crate) probe: fn() -> Probed,
+}
+
+impl QueryType {
+    pub(crate) fn of<T: Type + DeserializeOwned>() -> Self {
+        Self {
+            type_name: std::any::type_name::<T>(),
+            definition: T::definition,
+            probe: probe::probe::<T>,
+        }
+    }
 }
 
 impl Route {
@@ -34,13 +47,14 @@ impl Route {
     pub fn get(path: impl Into<Cow<'static, str>>) -> Self {
         Self {
             path: path.into(),
-            queries: Vec::new(),
+            profiles: Vec::new(),
             untouched: false,
         }
     }
 
     /// Adds a type the route's handler deserializes from the query string,
-    /// such as the `T` of axum's `Query<T>`.
+    /// such as the `T` of axum's `Query<T>`. Shorthand for
+    /// `.profile(Profile::of::<T>())`.
     ///
     /// The route keeps every key serde reads for `T`. Call it once per
     /// extractor when a handler has several, and once more for any parameter
@@ -48,12 +62,15 @@ impl Route {
     ///
     /// It must be the type the handler actually deserializes: the generated
     /// VCL drops every parameter `T` does not read.
-    pub fn query<T: Type + DeserializeOwned>(mut self) -> Self {
-        self.queries.push(QueryType {
-            type_name: std::any::type_name::<T>(),
-            definition: T::definition,
-            probe: probe::probe::<T>,
-        });
+    pub fn query<T: Type + DeserializeOwned>(self) -> Self {
+        self.profile(Profile::of::<T>())
+    }
+
+    /// Adds an origin whose reads the route must keep, such as
+    /// [`Profile::s3`] or a shield that reads parameters of its own.
+    /// A route with several profiles keeps the union of their keys.
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profiles.push(profile);
         self
     }
 

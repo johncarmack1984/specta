@@ -1,14 +1,16 @@
-//! Writes the planned routes as VCL.
+//! Writes the planned routes as VCL in the chosen dialect.
 
 use std::fmt::Write as _;
 
 use crate::{
+    Dialect,
     plan::{Filter, RoutePlan, Status},
     regex,
 };
 
 /// The export settings the text depends on.
 pub(crate) struct Settings<'a> {
+    pub(crate) dialect: Dialect,
     pub(crate) sub_prefix: &'a str,
     pub(crate) host: Option<&'a str>,
     pub(crate) max_url_len: usize,
@@ -36,11 +38,20 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
             let _ = writeln!(out, "# {}", comment(line));
         }
     }
+    let wiring = match settings.dialect {
+        Dialect::Vinyl => {
+            format!("# Include this file, then put `call {prefix}_recv;` at the top of `vcl_recv`.")
+        }
+        Dialect::Fastly => format!(
+            "# Add this to an init snippet, or near the top of your custom VCL, then put\n\
+             # `call {prefix}_recv;` in a recv snippet or at the top of `vcl_recv`."
+        ),
+    };
     let _ = writeln!(
         out,
         "#\n\
-         # Include this file, then put `call {prefix}_recv;` at the top of `vcl_recv`.\n\
-         # It keeps only the query parameters each route's types read, and it rewrites\n\
+         {wiring}\n\
+         # It keeps only the query parameters each route's origins read, and it rewrites\n\
          # a URL only for a GET or HEAD whose URL has no `#`, is at most {} bytes long,\n\
          # and has a query made of bytes the origin's URI parser accepts.",
         settings.max_url_len
@@ -68,7 +79,9 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
         })
         .collect();
 
-    if filtered.iter().any(|(_, filter)| settings.sorts(filter)) {
+    if settings.dialect == Dialect::Vinyl
+        && filtered.iter().any(|(_, filter)| settings.sorts(filter))
+    {
         // Vinyl accepts a module imported again exactly as before, so this
         // is safe when the main VCL imports std too.
         out.push_str("\nimport std;\n");
@@ -104,45 +117,90 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
     out.push_str("}\n");
 
     for (index, (plan, filter)) in filtered.iter().enumerate() {
-        let names: Vec<_> = filter.names.iter().map(String::as_str).collect();
-        let order = match (settings.sort_params, settings.sorts(filter)) {
-            (true, true) => "\n# Sorts them with std.querysort.",
-            (true, false) => "\n# Not sorted: a key can take more than one value.",
-            (false, _) => "",
-        };
-        let _ = writeln!(
-            out,
-            "\n# GET {}\n# Keeps {} (read by {}){order}\nsub {prefix}_route_{index} {{",
-            comment(plan.path),
-            comment(&names.join(", ")),
-            comment(&filter.types.join(", ")),
-        );
-        let _ = writeln!(
-            out,
-            "    set req.url = regsuball(req.url, {{\"{}\"}}, \"{}\");",
-            regex::filter(&raw_names(filter)),
-            regex::FILTER_REPLACEMENT
-        );
-        let _ = writeln!(
-            out,
-            "    set req.url = regsub(req.url, {{\"{}\"}}, \"{}\");",
-            regex::LEADING_AMPERSAND,
-            regex::KEEP_FIRST_GROUP
-        );
-        if settings.sorts(filter) {
-            out.push_str("    set req.url = std.querysort(req.url);\n");
-        }
-        if settings.strip_empty_query {
-            let _ = writeln!(
-                out,
-                "    set req.url = regsub(req.url, {{\"{}\"}}, \"{}\");",
-                regex::EMPTY_QUERY,
-                regex::KEEP_FIRST_GROUP
-            );
-        }
-        out.push_str("}\n");
+        route(&mut out, settings, index, plan, filter);
     }
     out
+}
+
+fn route(
+    out: &mut String,
+    settings: &Settings<'_>,
+    index: usize,
+    plan: &RoutePlan<'_>,
+    filter: &Filter,
+) {
+    let prefix = settings.sub_prefix;
+    let names: Vec<_> = filter.names.iter().map(String::as_str).collect();
+    let sources = comment(&filter.sources.join(", "));
+    let keeps = if names.is_empty() {
+        format!("no keys (none read by {sources})")
+    } else {
+        format!("{} (read by {sources})", comment(&names.join(", ")))
+    };
+    let order = match (settings.sort_params, settings.sorts(filter)) {
+        (true, true) => "\n# Sorts them with std.querysort.",
+        (true, false) => "\n# Not sorted: a key can take more than one value.",
+        (false, _) => "",
+    };
+    let passthrough: Vec<String> = filter.passthrough.iter().cloned().collect();
+    let left_alone = if passthrough.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n# Left alone when the query may carry {}.",
+            comment(&passthrough.join(", "))
+        )
+    };
+    let case = if filter.ignore_case {
+        "\n# Matches keys without regard to case."
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "\n# GET {}\n# Keeps {keeps}{case}{order}{left_alone}\nsub {prefix}_route_{index} {{",
+        comment(plan.path),
+    );
+
+    let mut statements = vec![
+        format!(
+            "set req.url = regsuball(req.url, {{\"{}\"}}, \"{}\");",
+            regex::filter(&raw_names(filter), filter.ignore_case),
+            regex::FILTER_REPLACEMENT
+        ),
+        format!(
+            "set req.url = regsub(req.url, {{\"{}\"}}, \"{}\");",
+            regex::LEADING_AMPERSAND,
+            regex::KEEP_FIRST_GROUP
+        ),
+    ];
+    if settings.sorts(filter) {
+        statements.push("set req.url = std.querysort(req.url);".to_string());
+    }
+    if settings.strip_empty_query {
+        statements.push(format!(
+            "set req.url = regsub(req.url, {{\"{}\"}}, \"{}\");",
+            regex::EMPTY_QUERY,
+            regex::KEEP_FIRST_GROUP
+        ));
+    }
+
+    if passthrough.is_empty() {
+        for statement in statements {
+            let _ = writeln!(out, "    {statement}");
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "    if (req.url !~ {{\"{}\"}}) {{",
+            regex::passthrough(&passthrough)
+        );
+        for statement in statements {
+            let _ = writeln!(out, "        {statement}");
+        }
+        out.push_str("    }\n");
+    }
+    out.push_str("}\n");
 }
 
 /// The keys a client can send without percent-encoding, longest first.

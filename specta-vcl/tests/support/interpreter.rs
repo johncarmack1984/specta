@@ -23,6 +23,8 @@ pub struct Program {
 
 struct RouteProgram {
     matcher: Regex,
+    /// Matches a URL the route leaves alone, such as one carrying a signature.
+    passthrough: Option<Regex>,
     steps: Vec<Step>,
 }
 
@@ -58,13 +60,20 @@ impl Program {
                 .and_then(|line| line.trim().strip_prefix("call "))
                 .and_then(|call| call.strip_suffix(';'))
                 .ok_or("a route branch does not call a subroutine")?;
-            let steps = block(vcl, &format!("sub {call} {{"))?
+            let body = block(vcl, &format!("sub {call} {{"))?;
+            let passthrough = body
+                .iter()
+                .find_map(|line| line.trim().strip_prefix("if (req.url !~ "))
+                .map(|condition| long_string(condition).and_then(regex))
+                .transpose()?;
+            let steps = body
                 .iter()
                 .filter(|line| line.trim().starts_with("set req.url = "))
                 .map(|line| step(line.trim()))
                 .collect::<Result<Vec<_>, _>>()?;
             routes.push(RouteProgram {
                 matcher: regex(long_string(condition)?)?,
+                passthrough,
                 steps,
             });
         }
@@ -78,7 +87,7 @@ impl Program {
         })
     }
 
-    /// The URL Vinyl would hand on after `call {prefix}_recv;`.
+    /// The URL Vinyl or Fastly would hand on after `call {prefix}_recv;`.
     pub fn run(&self, method: &str, host: &str, url: &[u8]) -> Result<Vec<u8>, String> {
         let mut text = to_chars(url);
         let host_matches = match &self.host {
@@ -88,6 +97,11 @@ impl Program {
         if (method == "GET" || method == "HEAD") && host_matches && matches(&self.guard, &text)? {
             for route in &self.routes {
                 if matches(&route.matcher, &text)? {
+                    if let Some(passthrough) = &route.passthrough
+                        && matches(passthrough, &text)?
+                    {
+                        break;
+                    }
                     for step in &route.steps {
                         text = match step {
                             Step::Regsub {

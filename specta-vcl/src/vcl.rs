@@ -1,11 +1,12 @@
 use std::{borrow::Cow, fs, path::Path};
 
-use crate::{Error, Route, plan, render};
+use crate::{Dialect, Error, Route, plan, render};
 
 /// Builds the VCL that keeps only the query parameters each route reads.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Vcl {
+    dialect: Dialect,
     routes: Vec<Route>,
     host: Option<String>,
     max_url_len: usize,
@@ -18,6 +19,7 @@ pub struct Vcl {
 impl Default for Vcl {
     fn default() -> Self {
         Self {
+            dialect: Dialect::Vinyl,
             routes: Vec::new(),
             host: None,
             max_url_len: 4096,
@@ -33,6 +35,12 @@ impl Vcl {
     /// An empty route table with the default settings.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Generates `dialect`. The default is [`Dialect::Vinyl`].
+    pub fn dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
     }
 
     /// Adds a route.
@@ -80,6 +88,10 @@ impl Vcl {
     /// either way, which costs only hit rate. Sorting needs a pointer per
     /// parameter in Vinyl's workspace; lower [`max_url_len`](Self::max_url_len)
     /// if you shrink `workspace_client`.
+    ///
+    /// [`Dialect::Fastly`] can't sort: Fastly's `querystring.sort` is not
+    /// documented for percent-encoded keys, so the export fails rather than
+    /// risk changing what the origin reads.
     pub fn sort_params(mut self, sort: bool) -> Self {
         self.sort_params = sort;
         self
@@ -104,6 +116,7 @@ impl Vcl {
         let plans = plan::plan(&self.routes)?;
         Ok(render::render(
             &render::Settings {
+                dialect: self.dialect,
                 sub_prefix: &self.sub_prefix,
                 host: self.host.as_deref(),
                 max_url_len: self.max_url_len,
@@ -154,6 +167,13 @@ impl Vcl {
         if !(1..=65535).contains(&self.max_url_len) {
             return Err(Error::InvalidMaxUrlLen {
                 max_url_len: self.max_url_len,
+            });
+        }
+        if self.sort_params && self.dialect == Dialect::Fastly {
+            return Err(Error::Unsupported {
+                dialect: self.dialect,
+                feature: "sort parameters",
+                reason: "querystring.sort is not documented for percent-encoded keys",
             });
         }
         Ok(())

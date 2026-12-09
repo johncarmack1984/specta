@@ -1,9 +1,22 @@
 use std::{io, path::PathBuf};
 
+use crate::Dialect;
+
 /// Error returned by the VCL exporter.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// The dialect can't do something the configuration asks for.
+    #[error("{dialect} can't {feature}: {reason}")]
+    Unsupported {
+        /// The dialect.
+        dialect: Dialect,
+        /// What the configuration asks for.
+        feature: &'static str,
+        /// Why the dialect can't do it safely.
+        reason: &'static str,
+    },
+
     /// A route's path is not a template the exporter supports.
     #[error("route `{path}`: {reason}")]
     InvalidPath {
@@ -22,9 +35,9 @@ pub enum Error {
         second: String,
     },
 
-    /// A route names no query type and is not marked untouched.
+    /// A route names no query type or profile and is not marked untouched.
     #[error(
-        "route `{path}` names no query type; add `.query::<T>()`, or `.untouched()` if its query must reach the origin unchanged"
+        "route `{path}` names no query type or profile; add `.query::<T>()` or `.profile(..)`, or `.untouched()` if its query must reach the origin unchanged"
     )]
     MissingQuery {
         /// The route's path.

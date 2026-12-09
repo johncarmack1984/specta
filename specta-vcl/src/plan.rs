@@ -8,13 +8,15 @@ use specta_serde::{DeserializeKeys, ValueKind, deserialize_keys};
 use crate::{
     Error,
     probe::Probed,
+    profile::Reads,
     route::{QueryType, Route},
     template::Template,
 };
 
-/// The most keys one route may keep. More would make the pattern long enough
-/// to need its own review.
-const MAX_KEYS: usize = 64;
+/// The most keys one route may keep: room for the S3 profile's 91 and a
+/// shield's. The tests run a route that size through vinyld and falco, so a
+/// longer pattern would need testing of its own.
+const MAX_KEYS: usize = 128;
 
 /// What the generated VCL does with one route.
 #[derive(Debug, Clone)]
@@ -34,23 +36,30 @@ pub(crate) enum Status {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Filter {
-    /// The query types the keys come from.
-    pub(crate) types: Vec<&'static str>,
-    /// Every key and alias the types read.
+    /// The profiles the keys come from, by name.
+    pub(crate) sources: Vec<String>,
+    /// Every key and alias the profiles read.
     pub(crate) names: BTreeSet<String>,
     /// Whether every key takes a single value.
     pub(crate) single_valued: bool,
+    /// Whether keys match without regard to ASCII case.
+    pub(crate) ignore_case: bool,
+    /// Keys whose presence leaves the URL alone.
+    pub(crate) passthrough: BTreeSet<String>,
 }
 
 impl Filter {
     fn absorb(&mut self, other: &Self) {
-        for type_name in &other.types {
-            if !self.types.contains(type_name) {
-                self.types.push(type_name);
+        for source in &other.sources {
+            if !self.sources.contains(source) {
+                self.sources.push(source.clone());
             }
         }
         self.names.extend(other.names.iter().cloned());
         self.single_valued &= other.single_valued;
+        // Keeping more keys, or leaving more URLs alone, only costs hit rate.
+        self.ignore_case |= other.ignore_case;
+        self.passthrough.extend(other.passthrough.iter().cloned());
     }
 }
 
@@ -116,9 +125,9 @@ pub(crate) fn plan(routes: &[Route]) -> Result<Vec<RoutePlan<'_>>, Error> {
     Ok(plans)
 }
 
-/// The route's status from its own query types, before overlaps.
+/// The route's status from its own profiles, before overlaps.
 fn own_status(route: &Route) -> Result<Status, Error> {
-    if route.queries.is_empty() {
+    if route.profiles.is_empty() {
         return Err(Error::MissingQuery {
             path: route.path.to_string(),
         });
@@ -126,37 +135,58 @@ fn own_status(route: &Route) -> Result<Status, Error> {
 
     let mut types = Types::default();
     let mut filter = Filter {
-        types: Vec::new(),
+        sources: Vec::new(),
         names: BTreeSet::new(),
         single_valued: true,
+        ignore_case: false,
+        passthrough: BTreeSet::new(),
     };
-    for query in &route.queries {
-        let dt = (query.definition)(&mut types);
-        let keys = deserialize_keys(&types, &dt).map_err(|source| Error::Serde {
-            path: route.path.to_string(),
-            type_name: query.type_name,
-            source: Box::new(source),
-        })?;
-        if let Some(reason) = keys.open.first() {
-            return Ok(Status::Untouched(format!(
-                "`{}` may read keys it does not list: {reason}",
-                query.type_name
-            )));
-        }
-        if keys.deny_unknown_fields {
-            return Ok(Status::Untouched(format!(
-                "`{}` denies unknown fields, so dropping one would turn a 400 into a 200",
-                query.type_name
-            )));
-        }
-        check_against_serde(route, query, &keys)?;
+    for profile in &route.profiles {
+        match &profile.reads {
+            Reads::Everything(reason) => {
+                return Ok(Status::Untouched(format!(
+                    "{} may read any key: {reason}",
+                    profile.name
+                )));
+            }
+            Reads::Keys(keys) => {
+                filter.names.extend(keys.iter().cloned());
+                filter.single_valued &= profile.single_valued;
+            }
+            Reads::Type(query) => {
+                let dt = (query.definition)(&mut types);
+                let keys = deserialize_keys(&types, &dt).map_err(|source| Error::Serde {
+                    path: route.path.to_string(),
+                    type_name: query.type_name,
+                    source: Box::new(source),
+                })?;
+                if let Some(reason) = keys.open.first() {
+                    return Ok(Status::Untouched(format!(
+                        "`{}` may read keys it does not list: {reason}",
+                        query.type_name
+                    )));
+                }
+                if keys.deny_unknown_fields {
+                    return Ok(Status::Untouched(format!(
+                        "`{}` denies unknown fields, so dropping one would turn a 400 into a 200",
+                        query.type_name
+                    )));
+                }
+                check_against_serde(route, query, &keys)?;
 
-        for key in &keys.keys {
-            filter.single_valued &= key.value == ValueKind::Single;
-            filter.names.insert(key.name.clone());
-            filter.names.extend(key.aliases.iter().cloned());
+                filter.single_valued &= profile.single_valued;
+                for key in &keys.keys {
+                    filter.single_valued &= key.value == ValueKind::Single;
+                    filter.names.insert(key.name.clone());
+                    filter.names.extend(key.aliases.iter().cloned());
+                }
+            }
         }
-        filter.types.push(query.type_name);
+        filter.ignore_case |= profile.ignore_case;
+        filter
+            .passthrough
+            .extend(profile.passthrough.iter().cloned());
+        filter.sources.push(profile.name.to_string());
     }
 
     if filter.names.contains("") {
@@ -166,7 +196,7 @@ fn own_status(route: &Route) -> Result<Status, Error> {
     }
     if filter.names.len() > MAX_KEYS {
         return Ok(Status::Untouched(format!(
-            "its types read {} keys, more than {MAX_KEYS}",
+            "its profiles read {} keys, more than {MAX_KEYS}",
             filter.names.len()
         )));
     }

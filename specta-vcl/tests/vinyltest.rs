@@ -22,7 +22,8 @@ use proptest::{
     test_runner::{Config, RngAlgorithm, TestRng, TestRunner},
 };
 
-use cases::{CASES, Errors, HOST};
+use cases::{CASES, HOST};
+use specta_vcl::Dialect;
 
 const SEED: [u8; 32] = *b"specta-vcl in vinyld, same seed!";
 const SAMPLES: usize = 1500;
@@ -116,7 +117,6 @@ fn vtc(vcl_path: &Path, corpus: &[(usize, String)], sort: bool) -> Result<String
         vcl_path.display()
     );
 
-    let errors = if sort { Errors::Kind } else { Errors::Exact };
     for (position, (index, url)) in corpus.iter().enumerate() {
         let case = CASES
             .get(*index)
@@ -125,7 +125,7 @@ fn vtc(vcl_path: &Path, corpus: &[(usize, String)], sort: bool) -> Result<String
         if sort && has_ties(&expected) {
             continue;
         }
-        cases::same_origin(case, url, &expected, errors)
+        cases::same_origin(case, url, &expected, sort)
             .map_err(|error| format!("corpus URL {url} breaks the invariant: {error}"))?;
         let (url, expected) = (vtc_string(url), vtc_string(&expected));
         let _ = writeln!(
@@ -183,7 +183,7 @@ fn vinyld_hands_on_the_urls_the_spec_expects() {
     let corpus = corpus();
     for sort in [false, true] {
         let vcl_path = dir.join(format!("specta-sort-{sort}.vcl"));
-        fs::write(&vcl_path, cases::vcl(sort)).expect("the VCL is written");
+        fs::write(&vcl_path, cases::vcl(sort, Dialect::Vinyl)).expect("the VCL is written");
         let vtc = vtc(&vcl_path, &corpus, sort).expect("the corpus keeps the invariant");
         let vtc_path = dir.join(format!("differential-sort-{sort}.vtc"));
         fs::write(&vtc_path, &vtc).expect("the VTC is written");

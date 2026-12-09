@@ -9,7 +9,7 @@ colon param: route `/a/:id`: write parameters as `{name}`, not `:name`
 partial param: route `/a/x{id}`: a parameter must fill its whole segment
 bad param name: route `/a/{bad-name}`: a parameter name must be letters, digits or `_`
 duplicate: routes `/users/{id}` and `/users/{name}` have the same template
-missing query: route `/a` names no query type; add `.query::<T>()`, or `.untouched()` if its query must reach the origin unchanged
+missing query: route `/a` names no query type or profile; add `.query::<T>()` or `.profile(..)`, or `.untouched()` if its query must reach the origin unchanged
 hidden rename: route `/a`: serde reads different keys for `test::vcl::HiddenRename` than its Specta type shows (only serde: ["cursorName"]; only Specta: ["cursor_name"])
 hand-written struct: route `/a`: serde reads different keys for `test::vcl::HandWrittenStruct` than its Specta type shows (only serde: ["b"]; only Specta: [])
 hand-written map: route `/a`: serde deserializes `test::vcl::HandWrittenMap` as a map, which its Specta type does not show
@@ -20,3 +20,4 @@ host space: `bad host` is not a host name: use letters, digits, `.` and `-`
 host empty: `` is not a host name: use letters, digits, `.` and `-`
 max url len zero: max_url_len must be from 1 to 65535, not 0
 max url len huge: max_url_len must be from 1 to 65535, not 70000
+fastly sort: Fastly VCL can't sort parameters: querystring.sort is not documented for percent-encoded keys

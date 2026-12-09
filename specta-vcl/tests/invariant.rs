@@ -1,7 +1,8 @@
 //! The generated VCL may cost hit rate but never changes what the origin
 //! reads. These tests run it through an interpreter that copies Vinyl's regex
-//! semantics, and compare what hyper and serde make of each URL before and
-//! after, with sorting off and on.
+//! semantics, and compare what each origin makes of a URL before and after:
+//! hyper and serde for the Rust routes, models of S3 and CloudFront for the
+//! others. They cover both dialects, and sorting where the dialect offers it.
 
 #[path = "support/cases.rs"]
 mod cases;
@@ -13,13 +14,21 @@ use proptest::{
     test_runner::{Config, RngAlgorithm, TestRng, TestRunner},
 };
 
-use cases::{CASES, Errors, HOST};
+use cases::{CASES, HOST};
 use interpreter::Program;
+use specta_vcl::Dialect;
 
 const SEED: [u8; 32] = *b"specta-vcl never changes answers";
 
-fn program(sort: bool) -> Program {
-    Program::parse(&cases::vcl(sort), "specta").expect("the generated VCL parses")
+/// The dialects and sort settings under test: Fastly can't sort.
+const VARIANTS: [(Dialect, bool); 3] = [
+    (Dialect::Vinyl, false),
+    (Dialect::Vinyl, true),
+    (Dialect::Fastly, false),
+];
+
+fn program(sort: bool, dialect: Dialect) -> Program {
+    Program::parse(&cases::vcl(sort, dialect), "specta").expect("the generated VCL parses")
 }
 
 fn runner() -> TestRunner {
@@ -41,43 +50,45 @@ fn run(program: &Program, method: &str, url: &str) -> Result<String, TestCaseErr
 
 #[test]
 fn the_filter_keeps_exactly_the_keys_the_route_reads() {
-    for sort in [false, true] {
-        let program = program(sort);
+    for (dialect, sort) in VARIANTS {
+        let program = program(sort, dialect);
         let result = runner().run(&cases::urls(), |(index, url)| {
             let case = CASES
                 .get(index)
                 .ok_or_else(|| TestCaseError::fail("no case"))?;
             let filtered = run(&program, "GET", &url)?;
             let expected = cases::expected(case, &url, 4096, sort);
-            prop_assert_eq!(&filtered, &expected, "sort: {} url: {}", sort, url);
+            prop_assert_eq!(&filtered, &expected, "{} sort {}: {}", dialect, sort, url);
             Ok(())
         });
-        assert!(result.is_ok(), "sort: {sort}: {result:?}");
+        assert!(result.is_ok(), "{dialect} sort {sort}: {result:?}");
     }
 }
 
 #[test]
 fn the_origin_reads_the_same_query_before_and_after() {
-    for (sort, errors) in [(false, Errors::Exact), (true, Errors::Kind)] {
-        let program = program(sort);
+    for (dialect, sort) in VARIANTS {
+        let program = program(sort, dialect);
         let result = runner().run(&cases::urls(), |(index, url)| {
             let case = CASES
                 .get(index)
                 .ok_or_else(|| TestCaseError::fail("no case"))?;
             let filtered = run(&program, "GET", &url)?;
-            cases::same_origin(case, &url, &filtered, errors).map_err(|error| {
-                TestCaseError::fail(format!("sort: {sort}: {url} -> {filtered}: {error}"))
+            cases::same_origin(case, &url, &filtered, sort).map_err(|error| {
+                TestCaseError::fail(format!(
+                    "{dialect} sort {sort}: {url} -> {filtered}: {error}"
+                ))
             })?;
             Ok(())
         });
-        assert!(result.is_ok(), "sort: {sort}: {result:?}");
+        assert!(result.is_ok(), "{dialect} sort {sort}: {result:?}");
     }
 }
 
 #[test]
 fn the_filter_is_idempotent_and_leaves_other_methods_alone() {
-    for sort in [false, true] {
-        let program = program(sort);
+    for (dialect, sort) in VARIANTS {
+        let program = program(sort, dialect);
         let result = runner().run(&cases::urls(), |(_, url)| {
             let filtered = run(&program, "GET", &url)?;
             prop_assert_eq!(&run(&program, "GET", &filtered)?, &filtered, "url: {}", url);
@@ -87,13 +98,13 @@ fn the_filter_is_idempotent_and_leaves_other_methods_alone() {
             }
             Ok(())
         });
-        assert!(result.is_ok(), "sort: {sort}: {result:?}");
+        assert!(result.is_ok(), "{dialect} sort {sort}: {result:?}");
     }
 }
 
 #[test]
 fn long_urls_stop_at_max_url_len() {
-    let program = program(false);
+    let program = program(false, Dialect::Vinyl);
     let case = CASES.first().expect("a case");
     for len in [4095_usize, 4096, 4097, 8192] {
         let mut url = format!("{}?cursor=x&utm_source=", case.path);
@@ -111,7 +122,7 @@ fn long_urls_stop_at_max_url_len() {
 
 #[test]
 fn unrouted_paths_are_left_alone() {
-    let program = program(false);
+    let program = program(false, Dialect::Vinyl);
     for url in [
         "/pages?utm_source=x",
         "/page/extra?utm_source=x",

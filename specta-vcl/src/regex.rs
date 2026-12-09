@@ -44,13 +44,14 @@ pub(crate) fn guard(max_len: usize) -> String {
     format!(r"^(?=.{{0,{max_len}}}\z)/[^?#]*+\?[\x21\x24-\x3b\x3d\x3f-\x7e]*+\z")
 }
 
-/// Matches `host`, case-insensitively, with or without a port.
+/// Writes `text` like [`escape`], with each letter as a two-letter class, so
+/// it matches without regard to ASCII case.
 ///
-/// Letters become two-letter classes rather than `(?i)`, so the pattern means
-/// the same to every regex engine that reads it.
-pub(crate) fn host(host: &str) -> String {
-    let mut out = String::from("^");
-    for byte in host.bytes() {
+/// Classes rather than `(?i)` keep the pattern meaning the same to every
+/// regex engine that reads it.
+fn escape_ignoring_case(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 4);
+    for byte in text.bytes() {
         if byte.is_ascii_alphabetic() {
             let _ = write!(
                 out,
@@ -62,8 +63,28 @@ pub(crate) fn host(host: &str) -> String {
             out.push_str(&escape(&char::from(byte).to_string()));
         }
     }
-    out.push_str(r"(?::[0-9]+)?\z");
     out
+}
+
+/// Matches `host`, case-insensitively, with or without a port.
+pub(crate) fn host(host: &str) -> String {
+    format!(r"^{}(?::[0-9]+)?\z", escape_ignoring_case(host))
+}
+
+/// The alternation of `names`, escaped, matching case when `ignore_case` is
+/// false.
+fn alternation(names: &[String], ignore_case: bool) -> String {
+    names
+        .iter()
+        .map(|name| {
+            if ignore_case {
+                escape_ignoring_case(name)
+            } else {
+                escape(name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// One query segment worth keeping, as the body of a capture group: a key
@@ -74,16 +95,12 @@ pub(crate) fn host(host: &str) -> String {
 /// alternation stays flat, since PCRE2 counts nested groups against
 /// `pcre2_depth_limit` when JIT is off; the lookahead, not the order, decides
 /// that `cursor` does not match `cursorName=1`.
-fn keep(names: &[String]) -> String {
+fn keep(names: &[String], ignore_case: bool) -> String {
     let encoded = r"[^=&%+]*+[%+][^&]*+";
     if names.is_empty() {
         return encoded.to_string();
     }
-    let alternation = names
-        .iter()
-        .map(|name| escape(name))
-        .collect::<Vec<_>>()
-        .join("|");
+    let alternation = alternation(names, ignore_case);
     format!(r"(?:{alternation})(?:=[^&]*+)?(?=&|\z)|{encoded}")
 }
 
@@ -91,12 +108,21 @@ fn keep(names: &[String]) -> String {
 ///
 /// Each match is one segment with its separator. The first `?` is always
 /// kept (group 1), a kept first segment is group 2 and a kept later segment
-/// with its `&` is group 3; Vinyl's `VRE_sub` writes a group that did not
-/// take part as nothing, so the replacement `\1\2\3` deletes a dropped
-/// segment whole.
-pub(crate) fn filter(names: &[String]) -> String {
-    let keep = keep(names);
+/// with its `&` is group 3. Vinyl's `VRE_sub`, Varnish's, and falco's model of
+/// Fastly all write a group that did not take part as nothing, so the
+/// replacement `\1\2\3` deletes a dropped segment whole.
+pub(crate) fn filter(names: &[String], ignore_case: bool) -> String {
+    let keep = keep(names, ignore_case);
     format!(r"(\?)({keep})?[^&]*+|(&(?:{keep}))|&[^&]*+")
+}
+
+/// Matches a URL whose query may carry one of `keys`: the key itself, in any
+/// case, or any key holding `%` or `+`, which could decode to one.
+pub(crate) fn passthrough(keys: &[String]) -> String {
+    format!(
+        r"[?&](?:{})(?:[=&]|\z)|[?&][^=&%+]*+[%+]",
+        alternation(keys, true)
+    )
 }
 
 /// The replacement for [`filter`].

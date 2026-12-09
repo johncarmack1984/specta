@@ -1,4 +1,4 @@
-// specta-vcl: VCL that keeps only the query parameters a route's types read.
+// specta-vcl: VCL that keeps only the query parameters a route's origins read.
 
 use std::{fmt, fmt::Write as _};
 
@@ -7,7 +7,7 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use specta::Type;
-use specta_vcl::{Route, Vcl};
+use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Vcl};
 
 use crate::serde_deserialize_keys::{
     BlockingReload, Extra, OpenMap, Outer, Page, PageFrom, Paged, Search, Skips, Strict, TagFilter,
@@ -44,6 +44,63 @@ fn route_table() {
         .export()
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-route-table", vcl);
+}
+
+/// Origins that aren't Rust: an S3 bucket, CloudFront distributions with and
+/// without signed URLs, a shield that reads parameters of its own, and
+/// origins that may read anything.
+fn origins() -> Vcl {
+    Vcl::default()
+        .route(Route::get("/media/{key}").profile(Profile::s3()))
+        .route(Route::get("/cdn/{key}").profile(Profile::cloudfront(
+            CloudFrontQueryStrings::Allowlist(vec!["v".to_string()]),
+            CloudFrontQueryStrings::Allowlist(vec!["w".to_string()]),
+            true,
+        )))
+        .route(Route::get("/assets/{key}").profile(Profile::cloudfront(
+            CloudFrontQueryStrings::None,
+            CloudFrontQueryStrings::None,
+            false,
+        )))
+        .route(
+            Route::get("/images/{key}")
+                .profile(Profile::s3())
+                .profile(Profile::keys("image shield", ["width", "height", "fit"])),
+        )
+        .route(Route::get("/legacy/{key}").profile(Profile::cloudfront(
+            CloudFrontQueryStrings::All,
+            CloudFrontQueryStrings::None,
+            false,
+        )))
+        .route(Route::get("/api/{key}").profile(Profile::cloudfront(
+            CloudFrontQueryStrings::None,
+            CloudFrontQueryStrings::AllExcept(vec!["utm_source".to_string()]),
+            false,
+        )))
+        .route(Route::get("/feed").profile(Profile::everything(
+            "feed service",
+            "it forwards the query to partners",
+        )))
+}
+
+#[test]
+fn origins_that_are_not_rust() {
+    let vcl = origins().export().expect("the route table is valid");
+    insta::assert_snapshot!("vcl-origins", vcl);
+}
+
+#[test]
+fn fastly_dialect() {
+    let vcl = Vcl::default()
+        .dialect(Dialect::Fastly)
+        .host("www.example.com")
+        .route(Route::get("/api/content/recipes").query::<Page>())
+        .route(Route::get("/live/{stream}/playlist.m3u8").query::<BlockingReload>())
+        .route(Route::get("/media/{key}").profile(Profile::s3()))
+        .export()
+        .expect("the route table is valid");
+    insta::assert_snapshot!("vcl-fastly", vcl);
+    assert_eq!(Dialect::default(), Dialect::Vinyl);
 }
 
 #[test]
@@ -267,6 +324,10 @@ fn errors() {
         ("host empty", Vcl::default().host("")),
         ("max url len zero", Vcl::default().max_url_len(0)),
         ("max url len huge", Vcl::default().max_url_len(70_000)),
+        (
+            "fastly sort",
+            Vcl::default().dialect(Dialect::Fastly).sort_params(true),
+        ),
     ];
     let mut out = String::new();
     for (name, vcl) in cases {

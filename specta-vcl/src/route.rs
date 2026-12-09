@@ -8,6 +8,29 @@ use crate::{
     probe::{self, Probed},
 };
 
+/// The route table every renderer works from: each GET route and the
+/// origins whose reads decide its kept query keys.
+///
+/// Build it once and pass it to [`Vcl::export`](crate::Vcl::export) for each
+/// dialect.
+#[derive(Debug, Clone, Default)]
+pub struct Routes {
+    pub(crate) routes: Vec<Route>,
+}
+
+impl Routes {
+    /// An empty route table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a route.
+    pub fn route(mut self, route: Route) -> Self {
+        self.routes.push(route);
+        self
+    }
+}
+
 /// A GET route and the origins whose reads decide its kept query keys.
 ///
 /// HEAD requests are filtered too: axum's `get()` serves them, Vinyl stores
@@ -43,7 +66,7 @@ impl Route {
     ///
     /// A `{name}` parameter must fill its segment. Catch-all `{*name}`
     /// segments, `:name` parameters and paths holding `?`, `#` or `&` are
-    /// rejected by [`Vcl::export`](crate::Vcl::export).
+    /// rejected at export.
     pub fn get(path: impl Into<Cow<'static, str>>) -> Self {
         Self {
             path: path.into(),
@@ -61,7 +84,7 @@ impl Route {
     /// middleware reads, so the route keeps the union.
     ///
     /// It must be the type the handler actually deserializes: the generated
-    /// VCL drops every parameter `T` does not read.
+    /// configuration drops every parameter `T` does not read.
     pub fn query<T: Type + DeserializeOwned>(self) -> Self {
         self.profile(Profile::of::<T>())
     }

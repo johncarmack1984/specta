@@ -1,9 +1,9 @@
-//! The PCRE2 patterns the generated VCL runs.
+//! The PCRE patterns the generated VCL runs.
 //!
-//! Every pattern is written for Vinyl's `regsub`/`regsuball`, which call
-//! PCRE2 on the URL's bytes. Literal text is escaped byte by byte, so a
-//! pattern holds only ASCII, never a `"` or `}`, and survives a VCL long
-//! string (`{"..."}`) unchanged.
+//! The patterns are written for Vinyl's `regsub`/`regsuball`, which call
+//! PCRE2 on the URL's bytes, and Fastly's, which do the same. Literal text is
+//! escaped byte by byte, so a pattern holds only ASCII, never a `"` or `}`,
+//! and survives a VCL long string (`{"..."}`) unchanged.
 
 use std::fmt::Write as _;
 
@@ -124,6 +124,29 @@ pub(crate) fn passthrough(keys: &[String]) -> String {
         alternation(keys, true)
     )
 }
+
+/// The `regsuball` pattern that drops every query segment whose key is one
+/// of `keys`, as sent, with its separator, and keeps every other byte.
+///
+/// Like [`filter`], each match is whole segments, so a `?` or a key inside
+/// another segment's value never starts a match. The first match is the `?`
+/// (group 1), any edge segments right after it with their `&`, and then the
+/// first other segment (group 2), so no `&` is left after the `?`. A later
+/// edge segment goes with its `&`, and a later other segment with its `&` is
+/// group 3, so the replacement is [`FILTER_REPLACEMENT`] too.
+pub(crate) fn remove(keys: &[String]) -> String {
+    let segment = format!(r"(?:{})(?:=[^&]*+)?(?=&|\z)", alternation(keys, false));
+    format!(r"(\?)(?:{segment}&)*+(?:{segment}\z|([^&]*+))|&{segment}|(&[^&]*+)")
+}
+
+/// A URL whose query has two or more parameters, so sorting can change it.
+pub(crate) const SORTABLE: &str = r"\?[^&]*+&";
+
+/// A URL whose query holds `%` or `+`. Fastly doesn't document how
+/// `querystring.sort` treats percent-encoding, and falco's model of it
+/// decodes keys without encoding them again, which would turn `%26` into a
+/// separator, so the Fastly VCL sorts only queries without either byte.
+pub(crate) const UNSORTABLE_ON_FASTLY: &str = r"\?[^%+]*+[%+]";
 
 /// The replacement for [`filter`].
 pub(crate) const FILTER_REPLACEMENT: &str = r"\1\2\3";

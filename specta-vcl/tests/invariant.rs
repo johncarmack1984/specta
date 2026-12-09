@@ -2,7 +2,7 @@
 //! reads. These tests run it through an interpreter that copies Vinyl's regex
 //! semantics, and compare what each origin makes of a URL before and after:
 //! hyper and serde for the Rust routes, models of S3 and CloudFront for the
-//! others. They cover both dialects, and sorting where the dialect offers it.
+//! others. They cover both dialects, with and without sorting.
 
 #[path = "support/cases.rs"]
 mod cases;
@@ -20,11 +20,12 @@ use specta_vcl::Dialect;
 
 const SEED: [u8; 32] = *b"specta-vcl never changes answers";
 
-/// The dialects and sort settings under test: Fastly can't sort.
-const VARIANTS: [(Dialect, bool); 3] = [
+/// The dialects and sort settings under test.
+const VARIANTS: [(Dialect, bool); 4] = [
     (Dialect::Vinyl, false),
     (Dialect::Vinyl, true),
     (Dialect::Fastly, false),
+    (Dialect::Fastly, true),
 ];
 
 fn program(sort: bool, dialect: Dialect) -> Program {
@@ -57,7 +58,7 @@ fn the_filter_keeps_exactly_the_keys_the_route_reads() {
                 .get(index)
                 .ok_or_else(|| TestCaseError::fail("no case"))?;
             let filtered = run(&program, "GET", &url)?;
-            let expected = cases::expected(case, &url, 4096, sort);
+            let expected = cases::expected(case, &url, 4096, sort, dialect);
             prop_assert_eq!(&filtered, &expected, "{} sort {}: {}", dialect, sort, url);
             Ok(())
         });
@@ -74,7 +75,8 @@ fn the_origin_reads_the_same_query_before_and_after() {
                 .get(index)
                 .ok_or_else(|| TestCaseError::fail("no case"))?;
             let filtered = run(&program, "GET", &url)?;
-            cases::same_origin(case, &url, &filtered, sort).map_err(|error| {
+            let consumed = cases::edge_consumed(&url, 4096);
+            cases::same_origin(case, &consumed, &filtered, sort).map_err(|error| {
                 TestCaseError::fail(format!(
                     "{dialect} sort {sort}: {url} -> {filtered}: {error}"
                 ))
@@ -117,6 +119,38 @@ fn long_urls_stop_at_max_url_len() {
             url.clone()
         };
         assert_eq!(filtered, expected, "length {}", url.len());
+    }
+}
+
+#[test]
+fn the_edge_keys_go_from_every_url_the_guard_admits() {
+    for (dialect, sort) in VARIANTS {
+        let program = program(sort, dialect);
+        for (url, expected) in [
+            ("/pages?token=1&a=2", "/pages?a=2"),
+            ("/pages?a=2&token=1&token&b", "/pages?a=2&b"),
+            ("/pages?token=1&token=2", "/pages?"),
+            ("/pages?token=1&&b", "/pages?&b"),
+            ("/pages?&a&tokenx=1", "/pages?&a&tokenx=1"),
+            ("/pages?a=?token=1&token=2", "/pages?a=?token=1"),
+            (
+                "/media/clip.mp4?token=1&X-Amz-Signature=x&utm_source=y",
+                "/media/clip.mp4?X-Amz-Signature=x&utm_source=y",
+            ),
+            ("/page?token=1&cursor=x", "/page?cursor=x"),
+            ("/page?cursor=x#&token=1", "/page?cursor=x#&token=1"),
+        ] {
+            assert_eq!(
+                run(&program, "GET", url).expect("the URL runs"),
+                expected,
+                "{dialect} sort {sort}: {url}"
+            );
+            assert_eq!(
+                run(&program, "POST", url).expect("the URL runs"),
+                url,
+                "{dialect} sort {sort}: POST {url}"
+            );
+        }
     }
 }
 

@@ -1,7 +1,8 @@
-//! Runs the VCL specta-vcl generates the way Vinyl would.
+//! Runs the VCL specta-vcl generates the way Vinyl or Fastly would.
 //!
-//! The interpreter reads the generated text back (the guard, the route
-//! branches and each route's statements) and executes it with fancy-regex.
+//! The interpreter reads the generated text back (the guard, the edge-key
+//! statements, the route branches and each route's statements) and executes
+//! it with fancy-regex.
 //! Each URL byte becomes the `char` with the same value, so a pattern's
 //! `\xHH`, `.` and negated classes match bytes, as they do in PCRE2 without
 //! UTF mode. `regsub` and `regsuball` copy `VRE_sub` in Vinyl's
@@ -9,6 +10,9 @@
 //! nothing, and each later match starting where the last one ended.
 //! `std.querysort` copies `vmod/vmod_std_querysort.c`, with a stable sort
 //! where Vinyl's `qsort` may order equal parameters either way.
+//! `querystring.sort` follows Fastly's documentation: parameters with no key
+//! dropped, the rest sorted by key, byte by byte and stable, and a URL with
+//! 32 or more parameters left as it is.
 
 use std::cmp::Ordering;
 
@@ -18,6 +22,9 @@ use fancy_regex::Regex;
 pub struct Program {
     guard: Regex,
     host: Option<Regex>,
+    /// Statements every admitted URL goes through before routing, such as
+    /// dropping the keys the edge consumes.
+    steps: Vec<Step>,
     routes: Vec<RouteProgram>,
 }
 
@@ -29,19 +36,31 @@ struct RouteProgram {
 }
 
 enum Step {
-    Regsub { pattern: Regex, replacement: String },
-    Regsuball { pattern: Regex, replacement: String },
+    Regsub {
+        pattern: Regex,
+        replacement: String,
+    },
+    Regsuball {
+        pattern: Regex,
+        replacement: String,
+    },
     Querysort,
+    /// `querystring.sort`, run when `when` matches and `unless` does not.
+    FastlySort {
+        when: Regex,
+        unless: Regex,
+    },
 }
 
 impl Program {
     /// Parses VCL generated with the subroutine prefix `prefix`.
     pub fn parse(vcl: &str, prefix: &str) -> Result<Self, String> {
-        let recv = block(vcl, &format!("sub {prefix}_recv {{"))?;
+        let recv = block(vcl, &format!("sub {prefix}_filter {{"))?;
         let guard = recv
             .iter()
             .find_map(|line| line.trim().strip_prefix("&& req.url ~ "))
-            .ok_or("no guard in the recv subroutine")?;
+            .ok_or("no guard in the filter subroutine")?;
+        let pre_steps = steps(&recv)?;
         let host = recv
             .iter()
             .find_map(|line| line.trim().strip_prefix("&& req.http.host ~ "));
@@ -66,15 +85,10 @@ impl Program {
                 .find_map(|line| line.trim().strip_prefix("if (req.url !~ "))
                 .map(|condition| long_string(condition).and_then(regex))
                 .transpose()?;
-            let steps = body
-                .iter()
-                .filter(|line| line.trim().starts_with("set req.url = "))
-                .map(|line| step(line.trim()))
-                .collect::<Result<Vec<_>, _>>()?;
             routes.push(RouteProgram {
                 matcher: regex(long_string(condition)?)?,
                 passthrough,
-                steps,
+                steps: steps(&body)?,
             });
         }
 
@@ -83,11 +97,12 @@ impl Program {
             host: host
                 .map(|host| long_string(host).and_then(regex))
                 .transpose()?,
+            steps: pre_steps,
             routes,
         })
     }
 
-    /// The URL Vinyl or Fastly would hand on after `call {prefix}_recv;`.
+    /// The URL Vinyl or Fastly would hand on after `call {prefix}_filter;`.
     pub fn run(&self, method: &str, host: &str, url: &[u8]) -> Result<Vec<u8>, String> {
         let mut text = to_chars(url);
         let host_matches = match &self.host {
@@ -95,6 +110,7 @@ impl Program {
             None => true,
         };
         if (method == "GET" || method == "HEAD") && host_matches && matches(&self.guard, &text)? {
+            text = run_steps(&self.steps, text)?;
             for route in &self.routes {
                 if matches(&route.matcher, &text)? {
                     if let Some(passthrough) = &route.passthrough
@@ -102,19 +118,7 @@ impl Program {
                     {
                         break;
                     }
-                    for step in &route.steps {
-                        text = match step {
-                            Step::Regsub {
-                                pattern,
-                                replacement,
-                            } => substitute(pattern, &text, replacement, false)?,
-                            Step::Regsuball {
-                                pattern,
-                                replacement,
-                            } => substitute(pattern, &text, replacement, true)?,
-                            Step::Querysort => querysort(&text),
-                        };
-                    }
+                    text = run_steps(&route.steps, text)?;
                     break;
                 }
             }
@@ -124,6 +128,53 @@ impl Program {
             .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
             .collect())
     }
+}
+
+fn run_steps(steps: &[Step], mut text: String) -> Result<String, String> {
+    for step in steps {
+        text = match step {
+            Step::Regsub {
+                pattern,
+                replacement,
+            } => substitute(pattern, &text, replacement, false)?,
+            Step::Regsuball {
+                pattern,
+                replacement,
+            } => substitute(pattern, &text, replacement, true)?,
+            Step::Querysort => querysort(&text),
+            Step::FastlySort { when, unless } => {
+                if matches(when, &text)? && !matches(unless, &text)? {
+                    fastly_sort(&text)
+                } else {
+                    text
+                }
+            }
+        };
+    }
+    Ok(text)
+}
+
+/// The statements in `lines` that set `req.url`, with the condition
+/// `querystring.sort` runs under.
+fn steps(lines: &[&str]) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    let mut condition: Option<(Regex, Regex)> = None;
+    for line in lines {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("if (req.url ~ ")
+            && let Some((when, unless)) = rest.split_once(" && req.url !~ ")
+        {
+            condition = Some((regex(long_string(when)?)?, regex(long_string(unless)?)?));
+        } else if line == "set req.url = querystring.sort(req.url);" {
+            let (when, unless) = condition
+                .take()
+                .ok_or("querystring.sort outside its condition")?;
+            steps.push(Step::FastlySort { when, unless });
+        } else if line.starts_with("set req.url = ") {
+            steps.push(step(line)?);
+        }
+    }
+    Ok(steps)
 }
 
 /// The lines between `header` and the `}` that closes it.
@@ -273,4 +324,25 @@ fn compare_params(a: &str, b: &str) -> Ordering {
         .zip(b.bytes())
         .find(|(x, y)| x != y)
         .map_or(Ordering::Equal, |(x, y)| x.cmp(&y))
+}
+
+/// `querystring.sort` as Fastly documents it: parameters with no key are
+/// dropped, a URL with 32 or more parameters is left as it is, and the rest
+/// are sorted by key, byte by byte, keeping repeated keys in order.
+fn fastly_sort(text: &str) -> String {
+    let Some((path, query)) = text.split_once('?') else {
+        return text.to_string();
+    };
+    let mut params: Vec<&str> = query
+        .split('&')
+        .filter(|param| !param.split('=').next().unwrap_or_default().is_empty())
+        .collect();
+    if params.len() >= 32 {
+        return text.to_string();
+    }
+    params.sort_by(|a, b| {
+        let key = |param: &str| param.split('=').next().unwrap_or_default().to_string();
+        key(a).cmp(&key(b))
+    });
+    format!("{path}?{}", params.join("&"))
 }

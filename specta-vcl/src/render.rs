@@ -1,6 +1,6 @@
 //! Writes the planned routes as VCL in the chosen dialect.
 
-use std::fmt::Write as _;
+use std::{collections::BTreeSet, fmt::Write as _};
 
 use crate::{
     Dialect,
@@ -17,6 +17,7 @@ pub(crate) struct Settings<'a> {
     pub(crate) strip_empty_query: bool,
     pub(crate) sort_params: bool,
     pub(crate) header: Option<&'a str>,
+    pub(crate) edge_keys: &'a BTreeSet<String>,
 }
 
 impl Settings<'_> {
@@ -39,12 +40,15 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
         }
     }
     let wiring = match settings.dialect {
-        Dialect::Vinyl => {
-            format!("# Include this file, then put `call {prefix}_recv;` at the top of `vcl_recv`.")
-        }
+        Dialect::Vinyl => format!(
+            "# Include this file, then put `call {prefix}_filter;` at the top of `vcl_hash`.\n\
+             # Code in `vcl_recv`, such as a token check or a rewrite, then sees the URL\n\
+             # as the client sent it, and the cache key and the origin get the filtered one."
+        ),
         Dialect::Fastly => format!(
-            "# Add this to an init snippet, or near the top of your custom VCL, then put\n\
-             # `call {prefix}_recv;` in a recv snippet or at the top of `vcl_recv`."
+            "# Add this to an init snippet, then put `call {prefix}_filter;` at the top of\n\
+             # `vcl_hash`, before `set req.hash += req.url;`, or in a recv snippet that runs\n\
+             # after every snippet reading the parameters it drops, such as a token check."
         ),
     };
     let _ = writeln!(
@@ -56,6 +60,14 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
          # and has a query made of bytes the origin's URI parser accepts.",
         settings.max_url_len
     );
+    let edge_keys: Vec<String> = settings.edge_keys.iter().cloned().collect();
+    if !edge_keys.is_empty() {
+        let _ = writeln!(
+            out,
+            "#\n# Edge keys, which it drops from every URL it rewrites because the edge reads\n# them and no origin receives them: {}",
+            comment(&edge_keys.join(", "))
+        );
+    }
 
     let untouched: Vec<_> = plans
         .iter()
@@ -87,8 +99,8 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
         out.push_str("\nimport std;\n");
     }
 
-    let _ = writeln!(out, "\nsub {prefix}_recv {{");
-    if filtered.is_empty() {
+    let _ = writeln!(out, "\nsub {prefix}_filter {{");
+    if filtered.is_empty() && edge_keys.is_empty() {
         out.push_str("    # No route is filtered.\n");
     } else {
         let _ = write!(
@@ -104,6 +116,14 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
             );
         }
         out.push_str(") {\n");
+        if !edge_keys.is_empty() {
+            let _ = writeln!(
+                out,
+                "        set req.url = regsuball(req.url, {{\"{}\"}}, \"{}\");",
+                regex::remove(&edge_keys),
+                regex::FILTER_REPLACEMENT,
+            );
+        }
         for (index, (plan, _)) in filtered.iter().enumerate() {
             let keyword = if index == 0 { "if" } else { "} elsif" };
             let _ = writeln!(
@@ -112,7 +132,10 @@ pub(crate) fn render(settings: &Settings<'_>, plans: &[RoutePlan<'_>]) -> String
                 plan.template.pattern()
             );
         }
-        out.push_str("        }\n    }\n");
+        if !filtered.is_empty() {
+            out.push_str("        }\n");
+        }
+        out.push_str("    }\n");
     }
     out.push_str("}\n");
 
@@ -137,10 +160,26 @@ fn route(
     } else {
         format!("{} (read by {sources})", comment(&names.join(", ")))
     };
-    let order = match (settings.sort_params, settings.sorts(filter)) {
-        (true, true) => "\n# Sorts them with std.querysort.",
-        (true, false) => "\n# Not sorted: a key can take more than one value.",
-        (false, _) => "",
+    let consumed: Vec<String> = filter.consumed.iter().cloned().collect();
+    let consumed = if consumed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n# The edge consumes {} as sent, before an origin could read it.",
+            comment(&consumed.join(", "))
+        )
+    };
+    let order = match (
+        settings.sort_params,
+        settings.sorts(filter),
+        settings.dialect,
+    ) {
+        (true, true, Dialect::Vinyl) => "\n# Sorts them with std.querysort.",
+        (true, true, Dialect::Fastly) => {
+            "\n# Sorts them with querystring.sort when the query has no `%` or `+`."
+        }
+        (true, false, _) => "\n# Not sorted: a key can take more than one value.",
+        (false, _, _) => "",
     };
     let passthrough: Vec<String> = filter.passthrough.iter().cloned().collect();
     let left_alone = if passthrough.is_empty() {
@@ -158,7 +197,7 @@ fn route(
     };
     let _ = writeln!(
         out,
-        "\n# GET {}\n# Keeps {keeps}{case}{order}{left_alone}\nsub {prefix}_route_{index} {{",
+        "\n# GET {}\n# Keeps {keeps}{consumed}{case}{order}{left_alone}\nsub {prefix}_route_{index} {{",
         comment(plan.path),
     );
 
@@ -175,7 +214,18 @@ fn route(
         ),
     ];
     if settings.sorts(filter) {
-        statements.push("set req.url = std.querysort(req.url);".to_string());
+        match settings.dialect {
+            Dialect::Vinyl => statements.push("set req.url = std.querysort(req.url);".to_string()),
+            Dialect::Fastly => {
+                statements.push(format!(
+                    "if (req.url ~ {{\"{}\"}} && req.url !~ {{\"{}\"}}) {{",
+                    regex::SORTABLE,
+                    regex::UNSORTABLE_ON_FASTLY
+                ));
+                statements.push("    set req.url = querystring.sort(req.url);".to_string());
+                statements.push("}".to_string());
+            }
+        }
     }
     if settings.strip_empty_query {
         statements.push(format!(
@@ -207,7 +257,7 @@ fn route(
 ///
 /// A key holding any other byte arrives encoded, and the filter keeps every
 /// segment whose key holds `%` or `+`.
-fn raw_names(filter: &Filter) -> Vec<String> {
+pub(crate) fn raw_names(filter: &Filter) -> Vec<String> {
     let mut names: Vec<String> = filter
         .names
         .iter()
@@ -220,7 +270,7 @@ fn raw_names(filter: &Filter) -> Vec<String> {
 
 /// Text for a `#` comment: printable ASCII as it is, every other byte as
 /// `\xHH`, so nothing a type or field is named can end the comment.
-fn comment(text: &str) -> String {
+pub(crate) fn comment(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if (0x20..=0x7e).contains(&byte) {

@@ -116,17 +116,17 @@ fn start_minio(minio: &Path, dir: &Path) -> Server {
     })
 }
 
-/// Starts vinyld in front of MinIO on `backend`. With `filter`, `vcl_recv`
-/// calls the generated VCL before passing the request on. A failed fetch
+/// Starts vinyld in front of MinIO on `backend`. With `filter`, `vcl_hash`
+/// calls the generated VCL, which also drops the edge's keys. A failed fetch
 /// gets a body without vinyld's per-request XID, so the two daemons' errors
 /// compare equal.
 fn start_vinyld(tree: &Path, dir: &Path, name: &str, backend: u16, filter: bool) -> Server {
     let specta = dir.join("specta.vcl");
     fs::write(&specta, cases::vcl(false, Dialect::Vinyl)).expect("the generated VCL is written");
-    let (include, call) = if filter {
+    let (include, hash) = if filter {
         (
             format!("include \"{}\";\n\n", specta.display()),
-            "    call specta_recv;\n",
+            "sub vcl_hash {\n    call specta_filter;\n}\n\n",
         )
     } else {
         (String::new(), "")
@@ -135,7 +135,8 @@ fn start_vinyld(tree: &Path, dir: &Path, name: &str, backend: u16, filter: bool)
         "vcl 4.1;\n\n\
          backend default {{ .host = \"127.0.0.1\"; .port = \"{backend}\"; }}\n\n\
          {include}\
-         sub vcl_recv {{\n{call}    return (pass);\n}}\n\n\
+         sub vcl_recv {{\n    return (pass);\n}}\n\n\
+         {hash}\
          sub vcl_deliver {{\n    set resp.http.x-url = req.url;\n}}\n\n\
          sub vcl_backend_error {{\n    set beresp.body = \"vinyld: \" + beresp.reason;\n    return (deliver);\n}}\n"
     );
@@ -447,8 +448,11 @@ fn minio_answers_the_same_through_the_generated_vcl() {
         .expect("a case for the object");
     let mut statuses = BTreeMap::new();
     for url in corpus(&path, &presigned) {
-        let forwarded = cases::expected(case, &url, 4096, false);
-        let model = cases::same_origin(case, &url, &forwarded, false);
+        let forwarded = cases::expected(case, &url, 4096, false, Dialect::Vinyl);
+        // The edge consumes its keys whatever the VCL does, so the answers to
+        // keep are the ones for the URL without them.
+        let consumed = cases::edge_consumed(&url, 4096);
+        let model = cases::same_origin(case, &consumed, &forwarded, false);
         assert!(
             model.is_ok(),
             "the S3 model rejects {url} -> {forwarded}: {model:?}"
@@ -456,7 +460,7 @@ fn minio_answers_the_same_through_the_generated_vcl() {
 
         // MinIO answers the URL the VCL should hand on as it answers the
         // original.
-        let direct = get(minio.port, &host, &url).expect("MinIO answers");
+        let direct = get(minio.port, &host, &consumed).expect("MinIO answers");
         let direct_forwarded = get(minio.port, &host, &forwarded).expect("MinIO answers");
         assert!(
             direct.same_answer(&direct_forwarded),
@@ -465,7 +469,7 @@ fn minio_answers_the_same_through_the_generated_vcl() {
 
         // vinyld answers alike with and without the generated VCL, and the
         // VCL hands on the URL the spec expects.
-        let plain = get(baseline.port, &host, &url).expect("the baseline vinyld answers");
+        let plain = get(baseline.port, &host, &consumed).expect("the baseline vinyld answers");
         let through = get(filtered.port, &host, &url).expect("the filtering vinyld answers");
         assert!(
             plain.same_answer(&through),

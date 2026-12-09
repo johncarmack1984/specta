@@ -5,10 +5,14 @@ use std::{cmp::Ordering, fmt::Debug};
 use proptest::{collection::vec, prelude::*, sample::select};
 use serde::{Deserialize, de::DeserializeOwned};
 use specta::Type;
-use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Vcl};
+use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Routes, Vcl};
 
 /// The host every test request is sent to.
 pub const HOST: &str = "example.com";
+
+/// The keys the edge in the tests reads and then removes, as a token check
+/// would. No route's origin reads them.
+pub const EDGE_KEYS: &[&str] = &["token"];
 
 /// vegify's catalog page.
 #[derive(Type, Deserialize, Debug, PartialEq, Default)]
@@ -404,12 +408,9 @@ pub const CASES: &[Case] = &[
     },
 ];
 
-/// The VCL for every route in [`CASES`] in `dialect`, sorting kept parameters
-/// when `sort` is set.
-pub fn vcl(sort: bool, dialect: Dialect) -> String {
-    Vcl::default()
-        .dialect(dialect)
-        .sort_params(sort)
+/// The route table for every route in [`CASES`].
+pub fn routes() -> Routes {
+    Routes::new()
         .route(Route::get("/page").query::<Page>())
         .route(Route::get("/search").query::<Search>())
         .route(Route::get("/tags").query::<Tags>())
@@ -422,7 +423,16 @@ pub fn vcl(sort: bool, dialect: Dialect) -> String {
             CloudFrontQueryStrings::Allowlist(vec!["w".to_string()]),
             true,
         )))
-        .export()
+}
+
+/// The VCL for [`routes`] in `dialect`, dropping [`EDGE_KEYS`] and sorting
+/// kept parameters when `sort` is set.
+pub fn vcl(sort: bool, dialect: Dialect) -> String {
+    Vcl::default()
+        .dialect(dialect)
+        .sort_params(sort)
+        .edge_keys(EDGE_KEYS.iter().copied())
+        .export(&routes())
         .expect("the route table is valid")
 }
 
@@ -478,6 +488,7 @@ fn segment(names: &'static [&'static str]) -> impl Strategy<Value = String> {
         2 => select(names).prop_flat_map(encoded),
         1 => select(names).prop_map(str::to_uppercase),
         1 => select(names).prop_map(str::to_lowercase),
+        1 => select(EDGE_KEYS).prop_map(str::to_string),
     ];
     (key, select(VALUES)).prop_map(|(key, value)| format!("{key}{value}"))
 }
@@ -510,24 +521,56 @@ pub fn urls() -> impl Strategy<Value = (usize, String)> {
     })
 }
 
+/// Whether the generated VCL rewrites `url` at all: it has a query, is at
+/// most `max_len` bytes, holds no `#`, and its query holds only bytes hyper
+/// accepts.
+pub fn admitted(url: &str, max_len: usize) -> bool {
+    url.split_once('?').is_some_and(|(_, query)| {
+        url.len() <= max_len
+            && !url.contains('#')
+            && query
+                .bytes()
+                .all(|byte| matches!(byte, 0x21 | 0x24..=0x3b | 0x3d | 0x3f..=0x7e))
+    })
+}
+
+/// Whether a query segment's key, as sent, is one of [`EDGE_KEYS`].
+fn is_edge_segment(segment: &str) -> bool {
+    EDGE_KEYS.contains(&segment.split('=').next().unwrap_or_default())
+}
+
+/// `url` after the edge consumes its keys: the segments whose key is one of
+/// [`EDGE_KEYS`] removed, every other byte kept, for a URL the VCL rewrites.
+/// The origin's answer to this is the one the VCL must preserve.
+pub fn edge_consumed(url: &str, max_len: usize) -> String {
+    match url.split_once('?') {
+        Some((path, query)) if admitted(url, max_len) => {
+            let kept: Vec<&str> = query.split('&').filter(|s| !is_edge_segment(s)).collect();
+            format!("{path}?{}", kept.join("&"))
+        }
+        _ => url.to_string(),
+    }
+}
+
 /// The URL the generated VCL should produce for a GET to `url` on `case`:
-/// the path, its `?`, and the segments whose key the route reads or holds
-/// `%` or `+`, in order, or sorted when `sort` is set and the route is
-/// sortable. A URL the guard refuses comes back unchanged.
-pub fn expected(case: &Case, url: &str, max_len: usize, sort: bool) -> String {
+/// the edge's keys dropped, then the path, its `?`, and the segments whose
+/// key the route reads or holds `%` or `+`, in order, or sorted when `sort`
+/// is set and the route is sortable, the way `dialect` sorts. A URL the guard
+/// refuses comes back unchanged, and one that may carry a passthrough key
+/// comes back with only the edge's keys dropped.
+pub fn expected(case: &Case, url: &str, max_len: usize, sort: bool, dialect: Dialect) -> String {
+    if !admitted(url, max_len) {
+        return url.to_string();
+    }
+    let url = edge_consumed(url, max_len);
     let Some(query) = url
         .strip_prefix(case.path)
         .and_then(|rest| rest.strip_prefix('?'))
     else {
-        return url.to_string();
+        return url;
     };
-    let admitted = url.len() <= max_len
-        && !url.contains('#')
-        && query
-            .bytes()
-            .all(|byte| matches!(byte, 0x21 | 0x24..=0x3b | 0x3d | 0x3f..=0x7e));
-    if !admitted || passes_through(case, query) {
-        return url.to_string();
+    if passes_through(case, query) {
+        return url.clone();
     }
     let reads = |key: &str| {
         case.names.iter().any(|name| {
@@ -546,7 +589,15 @@ pub fn expected(case: &Case, url: &str, max_len: usize, sort: bool) -> String {
         })
         .collect();
     if sort && case.sortable {
-        kept.sort_by(|a, b| compare_params(a, b));
+        match dialect {
+            Dialect::Vinyl => kept.sort_by(|a, b| compare_params(a, b)),
+            _ => {
+                let unencoded = kept.iter().all(|segment| !segment.contains(['%', '+']));
+                if kept.len() >= 2 && kept.len() < 32 && unencoded {
+                    kept.sort_by_key(|segment| segment.split('=').next().unwrap_or_default());
+                }
+            }
+        }
     }
     format!("{}?{}", case.path, kept.join("&"))
 }

@@ -7,7 +7,7 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use specta::Type;
-use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Vcl};
+use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Routes, Vcl};
 
 use crate::serde_deserialize_keys::{
     BlockingReload, Extra, OpenMap, Outer, Page, PageFrom, Paged, Search, Skips, Strict, TagFilter,
@@ -28,8 +28,7 @@ struct MeQuery {
 
 #[test]
 fn route_table() {
-    let vcl = Vcl::default()
-        .header("vegify's catalog and a live playlist.")
+    let routes = Routes::new()
         .route(Route::get("/api/content/recipes").query::<Page>())
         .route(Route::get("/api/content/ingredients").query::<Page>())
         .route(Route::get("/live/{stream}/playlist.m3u8").query::<BlockingReload>())
@@ -40,8 +39,10 @@ fn route_table() {
         .route(Route::get("/files/{name}").untouched())
         .route(Route::get("/files/latest").query::<Page>())
         .route(Route::get("/open").query::<OpenMap>())
-        .route(Route::get("/strict").query::<Strict>())
-        .export()
+        .route(Route::get("/strict").query::<Strict>());
+    let vcl = Vcl::default()
+        .header("vegify's catalog and a live playlist.")
+        .export(&routes)
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-route-table", vcl);
 }
@@ -49,8 +50,8 @@ fn route_table() {
 /// Origins that aren't Rust: an S3 bucket, CloudFront distributions with and
 /// without signed URLs, a shield that reads parameters of its own, and
 /// origins that may read anything.
-fn origins() -> Vcl {
-    Vcl::default()
+fn origins() -> Routes {
+    Routes::new()
         .route(Route::get("/media/{key}").profile(Profile::s3()))
         .route(Route::get("/cdn/{key}").profile(Profile::cloudfront(
             CloudFrontQueryStrings::Allowlist(vec!["v".to_string()]),
@@ -85,19 +86,50 @@ fn origins() -> Vcl {
 
 #[test]
 fn origins_that_are_not_rust() {
-    let vcl = origins().export().expect("the route table is valid");
+    let vcl = Vcl::default()
+        .export(&origins())
+        .expect("the route table is valid");
     insta::assert_snapshot!("vcl-origins", vcl);
+}
+
+/// Routes with an edge token: two templates whose path patterns overlap
+/// only on CloudFront and Akamai, a list route, an S3 bucket and an origin
+/// that may read anything.
+fn edge_routes() -> Routes {
+    Routes::new()
+        .route(Route::get("/api/content/recipes").query::<Page>())
+        .route(Route::get("/live/{stream}/playlist.m3u8").query::<BlockingReload>())
+        .route(Route::get("/items").query::<Paged<TagFilter>>())
+        .route(Route::get("/users/{id}").query::<UserQuery>())
+        .route(Route::get("/users/{id}/posts").query::<MeQuery>())
+        .route(Route::get("/media/{key}").profile(Profile::s3()))
+        .route(Route::get("/feed").profile(Profile::everything(
+            "feed service",
+            "it forwards the query to partners",
+        )))
+}
+
+#[test]
+fn edge_keys() {
+    let vcl = Vcl::default()
+        .edge_keys(["token"])
+        .export(&edge_routes())
+        .expect("the route table is valid");
+    insta::assert_snapshot!("vcl-edge-keys", vcl);
 }
 
 #[test]
 fn fastly_dialect() {
+    let routes = Routes::new()
+        .route(Route::get("/api/content/recipes").query::<Page>())
+        .route(Route::get("/live/{stream}/playlist.m3u8").query::<BlockingReload>())
+        .route(Route::get("/items").query::<Paged<TagFilter>>())
+        .route(Route::get("/media/{key}").profile(Profile::s3()));
     let vcl = Vcl::default()
         .dialect(Dialect::Fastly)
         .host("www.example.com")
-        .route(Route::get("/api/content/recipes").query::<Page>())
-        .route(Route::get("/live/{stream}/playlist.m3u8").query::<BlockingReload>())
-        .route(Route::get("/media/{key}").profile(Profile::s3()))
-        .export()
+        .sort_params(true)
+        .export(&routes)
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-fastly", vcl);
     assert_eq!(Dialect::default(), Dialect::Vinyl);
@@ -110,8 +142,7 @@ fn host_and_empty_query() {
         .strip_empty_query(true)
         .max_url_len(2048)
         .sub_prefix("catalog")
-        .route(Route::get("/").query::<UserQuery>())
-        .export()
+        .export(&Routes::new().route(Route::get("/").query::<UserQuery>()))
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-host-and-empty-query", vcl);
 }
@@ -120,11 +151,12 @@ fn host_and_empty_query() {
 /// `/items`, whose `tag` is a list that can depend on order.
 #[test]
 fn sorted_params() {
+    let routes = Routes::new()
+        .route(Route::get("/page").query::<Page>())
+        .route(Route::get("/items").query::<Paged<TagFilter>>());
     let vcl = Vcl::default()
         .sort_params(true)
-        .route(Route::get("/page").query::<Page>())
-        .route(Route::get("/items").query::<Paged<TagFilter>>())
-        .export()
+        .export(&routes)
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-sorted-params", vcl);
 }
@@ -132,8 +164,7 @@ fn sorted_params() {
 #[test]
 fn no_filtered_route() {
     let vcl = Vcl::default()
-        .route(Route::get("/raw").untouched())
-        .export()
+        .export(&Routes::new().route(Route::get("/raw").untouched()))
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-no-filtered-route", vcl);
 }
@@ -168,8 +199,7 @@ struct OddNames {
 #[test]
 fn odd_names() {
     let vcl = Vcl::default()
-        .route(Route::get("/odd").query::<OddNames>())
-        .export()
+        .export(&Routes::new().route(Route::get("/odd").query::<OddNames>()))
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-odd-names", vcl);
 }
@@ -189,7 +219,7 @@ fn closed_fixtures_agree_with_serde() {
         Route::get("/from").query::<PageFrom>(),
     ];
     for route in routes {
-        let vcl = Vcl::default().route(route).export();
+        let vcl = Vcl::default().export(&Routes::new().route(route));
         assert!(
             vcl.as_ref().is_ok_and(|vcl| vcl.contains("_route_0 {")),
             "{vcl:?}"
@@ -270,68 +300,87 @@ impl<'de> Visitor<'de> for AVisitor {
 
 #[test]
 fn errors() {
-    let cases: Vec<(&str, Vcl)> = vec![
-        (
-            "no leading slash",
-            Vcl::default().route(Route::get("api").untouched()),
-        ),
-        (
-            "query in path",
-            Vcl::default().route(Route::get("/a?b").untouched()),
-        ),
-        (
-            "catch-all",
-            Vcl::default().route(Route::get("/a/{*rest}").untouched()),
-        ),
-        (
-            "colon param",
-            Vcl::default().route(Route::get("/a/:id").untouched()),
-        ),
-        (
-            "partial param",
-            Vcl::default().route(Route::get("/a/x{id}").untouched()),
-        ),
-        (
-            "bad param name",
-            Vcl::default().route(Route::get("/a/{bad-name}").untouched()),
-        ),
+    let untouched = |path: &'static str| Routes::new().route(Route::get(path).untouched());
+    let cases: Vec<(&str, Vcl, Routes)> = vec![
+        ("no leading slash", Vcl::default(), untouched("api")),
+        ("query in path", Vcl::default(), untouched("/a?b")),
+        ("catch-all", Vcl::default(), untouched("/a/{*rest}")),
+        ("colon param", Vcl::default(), untouched("/a/:id")),
+        ("partial param", Vcl::default(), untouched("/a/x{id}")),
+        ("bad param name", Vcl::default(), untouched("/a/{bad-name}")),
         (
             "duplicate",
-            Vcl::default()
+            Vcl::default(),
+            Routes::new()
                 .route(Route::get("/users/{id}").untouched())
                 .route(Route::get("/users/{name}").untouched()),
         ),
-        ("missing query", Vcl::default().route(Route::get("/a"))),
+        (
+            "missing query",
+            Vcl::default(),
+            Routes::new().route(Route::get("/a")),
+        ),
         (
             "hidden rename",
-            Vcl::default().route(Route::get("/a").query::<HiddenRename>()),
+            Vcl::default(),
+            Routes::new().route(Route::get("/a").query::<HiddenRename>()),
         ),
         (
             "hand-written struct",
-            Vcl::default().route(Route::get("/a").query::<HandWrittenStruct>()),
+            Vcl::default(),
+            Routes::new().route(Route::get("/a").query::<HandWrittenStruct>()),
         ),
         (
             "hand-written map",
-            Vcl::default().route(Route::get("/a").query::<HandWrittenMap>()),
+            Vcl::default(),
+            Routes::new().route(Route::get("/a").query::<HandWrittenMap>()),
         ),
         (
             "hand-written string",
-            Vcl::default().route(Route::get("/a").query::<HandWrittenString>()),
+            Vcl::default(),
+            Routes::new().route(Route::get("/a").query::<HandWrittenString>()),
         ),
-        ("sub prefix digit", Vcl::default().sub_prefix("1st")),
-        ("sub prefix dash", Vcl::default().sub_prefix("my-vcl")),
-        ("host space", Vcl::default().host("bad host")),
-        ("host empty", Vcl::default().host("")),
-        ("max url len zero", Vcl::default().max_url_len(0)),
-        ("max url len huge", Vcl::default().max_url_len(70_000)),
+        (
+            "sub prefix digit",
+            Vcl::default().sub_prefix("1st"),
+            Routes::new(),
+        ),
+        (
+            "sub prefix dash",
+            Vcl::default().sub_prefix("my-vcl"),
+            Routes::new(),
+        ),
+        ("host space", Vcl::default().host("bad host"), Routes::new()),
+        ("host empty", Vcl::default().host(""), Routes::new()),
+        (
+            "max url len zero",
+            Vcl::default().max_url_len(0),
+            Routes::new(),
+        ),
+        (
+            "max url len huge",
+            Vcl::default().max_url_len(70_000),
+            Routes::new(),
+        ),
+        (
+            "edge key encoded",
+            Vcl::default().edge_keys(["to%6Ben"]),
+            Routes::new(),
+        ),
+        (
+            "edge key empty",
+            Vcl::default().edge_keys([""]),
+            Routes::new(),
+        ),
         (
             "fastly sort",
             Vcl::default().dialect(Dialect::Fastly).sort_params(true),
+            Routes::new(),
         ),
     ];
     let mut out = String::new();
-    for (name, vcl) in cases {
-        let result = match vcl.export() {
+    for (name, vcl, routes) in cases {
+        let result = match vcl.export(&routes) {
             Ok(_) => "exported".to_string(),
             Err(error) => error.to_string(),
         };
@@ -344,8 +393,15 @@ fn errors() {
 fn export_to_writes_the_file() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("nested").join("specta.vcl");
-    let vcl = Vcl::default().route(Route::get("/page").query::<Page>());
-    vcl.export_to(&path).expect("the file is written");
+    let routes = Routes::new().route(Route::get("/page").query::<Page>());
+    Vcl::default()
+        .export_to(&routes, &path)
+        .expect("the file is written");
     let written = std::fs::read_to_string(&path).expect("the file reads back");
-    assert_eq!(written, vcl.export().expect("the route table is valid"));
+    assert_eq!(
+        written,
+        Vcl::default()
+            .export(&routes)
+            .expect("the route table is valid")
+    );
 }

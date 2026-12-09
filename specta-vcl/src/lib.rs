@@ -8,14 +8,15 @@
 //! [`Profile`] of each origin: the type a Rust handler deserializes, after
 //! serde's renames, aliases and flattening, or the documented behavior of an
 //! origin Specta can't see, such as an S3 bucket or a CloudFront distribution.
-//! It then generates the VCL that keeps exactly those parameters.
+//! It then generates, from one [`Routes`] table, the VCL that keeps exactly
+//! those parameters.
 //!
 //! # Usage
 //!
 //! ```rust
 //! use serde::Deserialize;
 //! use specta::Type;
-//! use specta_vcl::{Dialect, Profile, Route, Vcl};
+//! use specta_vcl::{Dialect, Profile, Route, Routes, Vcl};
 //!
 //! #[derive(Type, Deserialize)]
 //! #[serde(rename_all = "camelCase")]
@@ -24,56 +25,71 @@
 //!     page_size: Option<u32>,
 //! }
 //!
-//! let vcl = Vcl::default()
+//! let routes = Routes::new()
 //!     .route(Route::get("/api/items").query::<Page>())
-//!     .route(Route::get("/media/{key}").profile(Profile::s3()))
-//!     .export()
-//!     .expect("the route table is valid");
+//!     .route(Route::get("/media/{key}").profile(Profile::s3()));
+//!
+//! let vcl = Vcl::default().export(&routes).expect("the route table is valid");
 //! assert!(vcl.contains("pageSize"));
 //!
 //! let fastly = Vcl::default()
 //!     .dialect(Dialect::Fastly)
-//!     .route(Route::get("/api/items").query::<Page>())
-//!     .export()
+//!     .edge_keys(["token"])
+//!     .export(&routes)
 //!     .expect("the route table is valid");
 //! assert!(fastly.contains("init snippet"));
 //! ```
 //!
 //! For Vinyl or Varnish, include the generated file and call its subroutine
-//! first thing in `vcl_recv`:
+//! first thing in `vcl_hash`:
 //!
 //! ```vcl
 //! include "specta.vcl";
 //!
-//! sub vcl_recv {
-//!     call specta_recv;
+//! sub vcl_hash {
+//!     call specta_filter;
 //! }
 //! ```
 //!
-//! For Fastly, put the generated subroutines in an init snippet and
-//! `call specta_recv;` in a recv snippet.
+//! For Fastly, put the generated subroutines in an init snippet, and call
+//! `specta_filter` at the top of `vcl_hash`, before `set req.hash += req.url;`,
+//! or from a recv snippet that runs after every snippet reading the parameters
+//! it drops.
+//!
+//! # The order of events at the edge
+//!
+//! The filter runs after `vcl_recv`, where the cache key is built, so edge code
+//! such as a token check or a rewrite sees the URL as the client sent it. Vinyl
+//! calls `vcl_hash` after `vcl_recv` whatever it returns. A parameter the edge
+//! reads and then removes, such as that token, belongs in
+//! [`Vcl::edge_keys`]: the filter drops it, as sent, from every URL it
+//! rewrites, so it fragments no cache key and reaches no origin.
+//!
+//! The VCL rewrites `req.url` itself, so the cache key and the request the
+//! origin receives stay one string. A parameter that reached the origin without
+//! being in the cache key would let one client's request decide the response
+//! cached for others, the web cache poisoning pattern; with one string, a
+//! parameter a profile misses is dropped for every client alike.
 //!
 //! # What it guarantees
 //!
-//! The rewrite changes `req.url` itself, so the cache key and the request the
-//! origin receives stay one string, and the origin reads the same query it
-//! would have read without the rewrite. For an origin on hyper that reads the
-//! query with `serde_urlencoded` (axum's `Query`) or `serde_html_form`
-//! (axum-extra's `Query`), the rewritten query deserializes to the same value
-//! as the original, and the request keeps its `?`. For an origin that checks a
-//! signature over the query, such as an S3 presigned URL or a CloudFront signed
-//! URL, the URL is left alone whenever a signature may be present.
+//! For an origin on hyper that reads the query with `serde_urlencoded` (axum's
+//! `Query`) or `serde_html_form` (axum-extra's `Query`), the rewritten query
+//! deserializes to the same value as the original, and the request keeps its
+//! `?`. For an origin that checks a signature over the query, such as an S3
+//! presigned URL or a CloudFront signed URL, the URL is left alone whenever a
+//! signature may be present.
 //!
 //! A URL is left alone when the request is not a GET or HEAD, when the URL holds
 //! `#` (hyper drops what follows, Vinyl does not), when it is longer than
 //! [`Vcl::max_url_len`], or when its query holds a byte hyper rejects.
 //!
-//! A route is left alone when one of its origins may read keys that can't be
-//! listed (a flattened map or enum, a type override, a CloudFront policy that
+//! A route is left untouched when one of its origins may read keys that can't
+//! be listed (a flattened map or enum, a type override, a CloudFront policy that
 //! forwards every query string), when a type denies unknown fields, or when it
-//! overlaps a route that is left alone. The generated file lists those routes
-//! and why. The export also asks serde which keys each type reads and fails if
-//! serde and the Specta type disagree.
+//! can get URLs meant for a route that is left untouched. The generated file
+//! lists those routes and why. The export also asks serde which keys each type
+//! reads and fails if serde and the Specta type disagree.
 //!
 //! # What it can't check
 //!
@@ -115,5 +131,5 @@ mod vcl;
 pub use dialect::Dialect;
 pub use error::Error;
 pub use profile::{CloudFrontQueryStrings, Profile};
-pub use route::Route;
+pub use route::{Route, Routes};
 pub use vcl::Vcl;

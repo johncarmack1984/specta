@@ -1,6 +1,6 @@
 [package]
 name = "specta-vcl"
-description = "Generate VCL that keeps only the query parameters your Rust types read"
+description = "Generate VCL that keeps only the query parameters your origins read"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.95"

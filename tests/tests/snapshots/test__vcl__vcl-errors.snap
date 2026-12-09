@@ -20,4 +20,6 @@ host space: `bad host` is not a host name: use letters, digits, `.` and `-`
 host empty: `` is not a host name: use letters, digits, `.` and `-`
 max url len zero: max_url_len must be from 1 to 65535, not 0
 max url len huge: max_url_len must be from 1 to 65535, not 70000
-fastly sort: Fastly VCL can't sort parameters: querystring.sort is not documented for percent-encoded keys
+edge key encoded: edge key `to%6Ben` must be a non-empty key that a client sends without percent-encoding
+edge key empty: edge key `` must be a non-empty key that a client sends without percent-encoding
+fastly sort: exported

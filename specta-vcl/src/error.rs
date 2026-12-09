@@ -1,20 +1,16 @@
 use std::{io, path::PathBuf};
 
-use crate::Dialect;
-
-/// Error returned by the VCL exporter.
+/// Error returned by the exporters.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The dialect can't do something the configuration asks for.
-    #[error("{dialect} can't {feature}: {reason}")]
-    Unsupported {
-        /// The dialect.
-        dialect: Dialect,
-        /// What the configuration asks for.
-        feature: &'static str,
-        /// Why the dialect can't do it safely.
-        reason: &'static str,
+    /// An edge key is not a query key a client can send unencoded.
+    #[error(
+        "edge key `{key}` must be a non-empty key that a client sends without percent-encoding"
+    )]
+    InvalidEdgeKey {
+        /// The rejected key.
+        key: String,
     },
 
     /// A route's path is not a template the exporter supports.

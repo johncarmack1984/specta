@@ -1,4 +1,5 @@
-//! Decides, route by route, which query keys the generated VCL keeps.
+//! Decides, route by route, which query keys the generated configuration
+//! keeps.
 
 use std::{collections::BTreeSet, iter};
 
@@ -9,7 +10,7 @@ use crate::{
     Error,
     probe::Probed,
     profile::Reads,
-    route::{QueryType, Route},
+    route::{QueryType, Route, Routes},
     template::Template,
 };
 
@@ -18,7 +19,7 @@ use crate::{
 /// longer pattern would need testing of its own.
 const MAX_KEYS: usize = 128;
 
-/// What the generated VCL does with one route.
+/// What the generated configuration does with one route.
 #[derive(Debug, Clone)]
 pub(crate) struct RoutePlan<'a> {
     pub(crate) path: &'a str,
@@ -46,6 +47,9 @@ pub(crate) struct Filter {
     pub(crate) ignore_case: bool,
     /// Keys whose presence leaves the URL alone.
     pub(crate) passthrough: BTreeSet<String>,
+    /// Keys an origin reads that the edge consumes first, as sent. Another
+    /// spelling, such as another case, still reaches the origin.
+    pub(crate) consumed: BTreeSet<String>,
 }
 
 impl Filter {
@@ -63,10 +67,13 @@ impl Filter {
     }
 }
 
-/// Plans every route, in the order the generated VCL tests them.
-pub(crate) fn plan(routes: &[Route]) -> Result<Vec<RoutePlan<'_>>, Error> {
-    let mut plans: Vec<RoutePlan<'_>> = Vec::with_capacity(routes.len());
-    for route in routes {
+/// Plans every route from its own profiles, in declaration order.
+///
+/// [`resolve`] then accounts for routes that can share a URL, which depends
+/// on how the target matches paths.
+pub(crate) fn plan(routes: &Routes) -> Result<Vec<RoutePlan<'_>>, Error> {
+    let mut plans: Vec<RoutePlan<'_>> = Vec::with_capacity(routes.routes.len());
+    for route in &routes.routes {
         let template = Template::parse(&route.path).map_err(|reason| Error::InvalidPath {
             path: route.path.to_string(),
             reason,
@@ -88,10 +95,21 @@ pub(crate) fn plan(routes: &[Route]) -> Result<Vec<RoutePlan<'_>>, Error> {
             status,
         });
     }
+    Ok(plans)
+}
 
-    // A URL two templates both match goes to whichever branch the VCL tests
-    // first, so each route keeps the keys of every route it overlaps, and
-    // stays untouched when one of them is untouched for its own reasons.
+/// Gives each filtered route the keys of every route whose URLs its matcher
+/// can also match, notes the ones the edge consumes, and sorts the routes into
+/// the order the target tests them.
+///
+/// `matches(a, b)` says whether a URL the target sends to route `a` can be
+/// one route `b` serves. A route that may get another route's URL keeps that
+/// route's keys too, and stays untouched when that route is untouched.
+pub(crate) fn resolve<'a>(
+    plans: Vec<RoutePlan<'a>>,
+    matches: impl Fn(&Template, &Template) -> bool,
+    edge_keys: &BTreeSet<String>,
+) -> Vec<RoutePlan<'a>> {
     let statuses: Vec<Status> = plans
         .iter()
         .enumerate()
@@ -101,28 +119,34 @@ pub(crate) fn plan(routes: &[Route]) -> Result<Vec<RoutePlan<'_>>, Error> {
             };
             let mut filter = mine.clone();
             for (other_index, other) in plans.iter().enumerate() {
-                if other_index == index || !plan.template.overlaps(&other.template) {
+                if other_index == index || !matches(&plan.template, &other.template) {
                     continue;
                 }
                 match &other.status {
                     Status::Untouched(_) => {
                         return Status::Untouched(format!(
-                            "it overlaps `{}`, which is left untouched",
+                            "it can get URLs for `{}`, which is left untouched",
                             other.path
                         ));
                     }
                     Status::Filter(theirs) => filter.absorb(theirs),
                 }
             }
+            // The edge consumes these spellings before an origin could read
+            // them. The names stay, since another spelling of one still
+            // reaches an origin that ignores case; each target leaves out
+            // only the exact spelling.
+            filter.consumed = filter.names.intersection(edge_keys).cloned().collect();
             Status::Filter(filter)
         })
         .collect();
-    for (plan, status) in plans.iter_mut().zip(statuses) {
-        plan.status = status;
-    }
-
+    let mut plans: Vec<RoutePlan<'a>> = plans
+        .into_iter()
+        .zip(statuses)
+        .map(|(plan, status)| RoutePlan { status, ..plan })
+        .collect();
     plans.sort_by(|a, b| (a.template.precedence(), a.path).cmp(&(b.template.precedence(), b.path)));
-    Ok(plans)
+    plans
 }
 
 /// The route's status from its own profiles, before overlaps.
@@ -140,6 +164,7 @@ fn own_status(route: &Route) -> Result<Status, Error> {
         single_valued: true,
         ignore_case: false,
         passthrough: BTreeSet::new(),
+        consumed: BTreeSet::new(),
     };
     for profile in &route.profiles {
         match &profile.reads {

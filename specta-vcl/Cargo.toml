@@ -1,13 +1,13 @@
 [package]
 name = "specta-vcl"
-description = "Generate VCL that keeps only the query parameters your origins read"
+description = "Generate the cache key configuration that keeps only the query parameters your origins read"
 version = "0.0.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/specta-rs/specta"
 documentation = "https://docs.rs/specta-vcl/latest/specta-vcl"
-keywords = ["specta", "vcl", "varnish", "cache", "typesafe"]
+keywords = ["specta", "vcl", "cdn", "cache", "typesafe"]
 categories = ["web-programming", "caching"]
 readme = "../README.md"
 # A prototype: the release workflow publishes every crate in the workspace.
@@ -23,7 +23,8 @@ workspace = true
 [dependencies]
 specta = { version = "=2.0.0-rc.29", path = "../specta" }
 specta-serde = { version = "=0.0.16", path = "../specta-serde" }
-serde = "1.0.228"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 
 [dev-dependencies]

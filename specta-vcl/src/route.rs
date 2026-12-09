@@ -11,8 +11,8 @@ use crate::{
 /// The route table every renderer works from: each GET route and the
 /// origins whose reads decide its kept query keys.
 ///
-/// Build it once and pass it to [`Vcl::export`](crate::Vcl::export) for each
-/// dialect.
+/// Build it once and pass it to [`Vcl`](crate::Vcl),
+/// [`Akamai`](crate::Akamai) and [`CloudFront`](crate::CloudFront).
 #[derive(Debug, Clone, Default)]
 pub struct Routes {
     pub(crate) routes: Vec<Route>,

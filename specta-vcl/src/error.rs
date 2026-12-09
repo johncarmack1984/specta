@@ -4,6 +4,17 @@ use std::{io, path::PathBuf};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// A route's path can't be written as the target's path pattern.
+    #[error("route `{path}` can't become a path pattern for {target}: {reason}")]
+    InvalidPattern {
+        /// The route's path.
+        path: String,
+        /// The configuration being generated.
+        target: &'static str,
+        /// Why the path can't be written.
+        reason: &'static str,
+    },
+
     /// An edge key is not a query key a client can send unencoded.
     #[error(
         "edge key `{key}` must be a non-empty key that a client sends without percent-encoding"
@@ -103,6 +114,13 @@ pub enum Error {
     InvalidMaxUrlLen {
         /// The rejected length.
         max_url_len: usize,
+    },
+
+    /// Failed to write generated JSON.
+    #[error("failed to write JSON: {source}")]
+    Json {
+        /// Source serialization error.
+        source: serde_json::Error,
     },
 
     /// Failed to create the parent directory for exported VCL.

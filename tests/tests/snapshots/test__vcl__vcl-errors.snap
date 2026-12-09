@@ -23,3 +23,9 @@ max url len huge: max_url_len must be from 1 to 65535, not 70000
 edge key encoded: edge key `to%6Ben` must be a non-empty key that a client sends without percent-encoding
 edge key empty: edge key `` must be a non-empty key that a client sends without percent-encoding
 fastly sort: exported
+akamai literal star: route `/files/*.jpg` can't become a path pattern for Akamai: a path pattern can't hold a literal `*`
+akamai edge key: edge key `a b` must be a non-empty key that a client sends without percent-encoding
+cloudfront literal star: route `/files/*.jpg` can't become a path pattern for CloudFront: a path pattern can't hold a literal `*`
+cloudfront comma: route `/a/b,c` can't become a path pattern for CloudFront: a path pattern holds only letters, digits and `_-.*$/~"'@:+`
+cloudfront too long: route `/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` can't become a path pattern for CloudFront: a path pattern is at most 255 characters
+cloudfront edge key: edge key `a&b` must be a non-empty key that a client sends without percent-encoding

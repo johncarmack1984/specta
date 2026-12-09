@@ -2376,6 +2376,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_html_form",
+ "serde_json",
  "serde_urlencoded",
  "specta",
  "specta-serde",

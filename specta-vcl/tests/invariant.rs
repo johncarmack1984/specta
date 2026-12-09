@@ -2,10 +2,13 @@
 //! reads. These tests run it through an interpreter that copies Vinyl's regex
 //! semantics, and compare what each origin makes of a URL before and after:
 //! hyper and serde for the Rust routes, models of S3 and CloudFront for the
-//! others. They cover both dialects, with and without sorting.
+//! others. They cover both dialects, with and without sorting, and run the
+//! same URLs through models of the Akamai rule and the CloudFront settings.
 
 #[path = "support/cases.rs"]
 mod cases;
+#[path = "support/edges.rs"]
+mod edges;
 #[path = "support/interpreter.rs"]
 mod interpreter;
 
@@ -14,9 +17,10 @@ use proptest::{
     test_runner::{Config, RngAlgorithm, TestRng, TestRunner},
 };
 
-use cases::{CASES, HOST};
+use cases::{CASES, EDGE_KEYS, HOST};
+use edges::{AkamaiRule, CloudFrontBehaviors, encodes_a_read_key, glob_matches, without};
 use interpreter::Program;
-use specta_vcl::Dialect;
+use specta_vcl::{Akamai, CloudFront, Dialect};
 
 const SEED: [u8; 32] = *b"specta-vcl never changes answers";
 
@@ -165,5 +169,89 @@ fn unrouted_paths_are_left_alone() {
         "/PAGE?utm_source=x",
     ] {
         assert_eq!(run(&program, "GET", url).expect("the URL runs"), url);
+    }
+}
+
+#[test]
+fn an_akamai_cache_key_never_joins_urls_the_origin_tells_apart() {
+    let rule = Akamai::default()
+        .edge_keys(EDGE_KEYS.iter().copied())
+        .export(&cases::routes())
+        .expect("the route table is valid");
+    let rule = AkamaiRule::parse(&rule);
+    let result = runner().run(&cases::urls(), |(index, url)| {
+        let case = CASES
+            .get(index)
+            .ok_or_else(|| TestCaseError::fail("no case"))?;
+        // A client never sends a fragment, so an edge never sees one.
+        if url.contains('#') {
+            return Ok(());
+        }
+        let (forwarded, keyed) = rule.apply(&url);
+        cases::same_origin(case, &forwarded, &keyed, false).map_err(|error| {
+            TestCaseError::fail(format!(
+                "{url}: forwarded {forwarded}, keyed {keyed}: {error}"
+            ))
+        })?;
+        Ok(())
+    });
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn cloudfront_forwards_what_the_origin_reads() {
+    for signed_urls in [false, true] {
+        let mut edge: Vec<&str> = EDGE_KEYS.to_vec();
+        if signed_urls {
+            edge.extend(["Expires", "Key-Pair-Id", "Policy", "Signature"]);
+        }
+        let behaviors = CloudFront::default()
+            .signed_urls(signed_urls)
+            .edge_keys(EDGE_KEYS.iter().copied())
+            .export(&cases::routes())
+            .expect("the route table is valid");
+        let behaviors = CloudFrontBehaviors::parse(&behaviors);
+        let result = runner().run(&cases::urls(), |(index, url)| {
+            let case = CASES
+                .get(index)
+                .ok_or_else(|| TestCaseError::fail("no case"))?;
+            // A client never sends a fragment, so an edge never sees one.
+            if url.contains('#') {
+                return Ok(());
+            }
+            // The edge consumes its keys before the cache key is built.
+            let consumed = without(&url, &edge);
+            // Gaps the documentation states: an encoded spelling of a key the
+            // origin reads, and a query the origin would reject for a byte in
+            // a parameter CloudFront drops.
+            if encodes_a_read_key(case, &url) || http::Uri::try_from(consumed.as_str()).is_err() {
+                return Ok(());
+            }
+            let forwarded = behaviors.apply(&consumed);
+            cases::same_origin(case, &consumed, &forwarded, false).map_err(|error| {
+                TestCaseError::fail(format!(
+                    "signed {signed_urls}: {url}: forwarded {forwarded}: {error}"
+                ))
+            })?;
+            Ok(())
+        });
+        assert!(result.is_ok(), "signed {signed_urls}: {result:?}");
+    }
+}
+
+#[test]
+fn glob_patterns_match_like_cloudfront_and_akamai() {
+    for (pattern, path, matches) in [
+        ("/media/*", "/media/a", true),
+        ("/media/*", "/media/a/b", true),
+        ("/media/*", "/media/", true),
+        ("/media/*", "/medias/a", false),
+        ("/live/*/playlist.m3u8", "/live/a/b/playlist.m3u8", true),
+        ("/live/*/playlist.m3u8", "/live/a/playlist.m3u8x", false),
+        ("/a??.jpg", "/abc.jpg", true),
+        ("/a??.jpg", "/ab.jpg", false),
+        ("/page", "/Page", false),
+    ] {
+        assert_eq!(glob_matches(pattern, path), matches, "{pattern} {path}");
     }
 }

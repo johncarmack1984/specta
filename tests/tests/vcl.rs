@@ -1,4 +1,4 @@
-// specta-vcl: VCL that keeps only the query parameters a route's origins read.
+// specta-vcl: cache key configuration that keeps only the query parameters a route's origins read.
 
 use std::{fmt, fmt::Write as _};
 
@@ -7,7 +7,9 @@ use serde::{
     de::{MapAccess, Visitor},
 };
 use specta::Type;
-use specta_vcl::{CloudFrontQueryStrings, Dialect, Profile, Route, Routes, Vcl};
+use specta_vcl::{
+    Akamai, CloudFront, CloudFrontQueryStrings, Dialect, Profile, Route, Routes, Vcl,
+};
 
 use crate::serde_deserialize_keys::{
     BlockingReload, Extra, OpenMap, Outer, Page, PageFrom, Paged, Search, Skips, Strict, TagFilter,
@@ -116,6 +118,33 @@ fn edge_keys() {
         .export(&edge_routes())
         .expect("the route table is valid");
     insta::assert_snapshot!("vcl-edge-keys", vcl);
+}
+
+#[test]
+fn akamai_rule() {
+    let rule = Akamai::default()
+        .edge_keys(["__token__"])
+        .export(&edge_routes())
+        .expect("the route table is valid");
+    insta::assert_snapshot!("vcl-akamai", rule);
+    let rule = Akamai::default()
+        .rule_name("cache key for origins that aren't Rust")
+        .export(&origins())
+        .expect("the route table is valid");
+    insta::assert_snapshot!("vcl-akamai-origins", rule);
+}
+
+#[test]
+fn cloudfront_behaviors() {
+    let behaviors = CloudFront::default()
+        .signed_urls(true)
+        .export(&edge_routes())
+        .expect("the route table is valid");
+    insta::assert_snapshot!("vcl-cloudfront", behaviors);
+    let behaviors = CloudFront::default()
+        .export(&origins())
+        .expect("the route table is valid");
+    insta::assert_snapshot!("vcl-cloudfront-origins", behaviors);
 }
 
 #[test]
@@ -381,6 +410,35 @@ fn errors() {
     let mut out = String::new();
     for (name, vcl, routes) in cases {
         let result = match vcl.export(&routes) {
+            Ok(_) => "exported".to_string(),
+            Err(error) => error.to_string(),
+        };
+        let _ = writeln!(out, "{name}: {result}");
+    }
+    let star = untouched("/files/*.jpg");
+    let comma = untouched("/a/b,c");
+    let long = Routes::new().route(Route::get(format!("/{}", "a".repeat(255))).untouched());
+    let others = [
+        ("akamai literal star", Akamai::default().export(&star)),
+        (
+            "akamai edge key",
+            Akamai::default().edge_keys(["a b"]).export(&Routes::new()),
+        ),
+        (
+            "cloudfront literal star",
+            CloudFront::default().export(&star),
+        ),
+        ("cloudfront comma", CloudFront::default().export(&comma)),
+        ("cloudfront too long", CloudFront::default().export(&long)),
+        (
+            "cloudfront edge key",
+            CloudFront::default()
+                .edge_keys(["a&b"])
+                .export(&Routes::new()),
+        ),
+    ];
+    for (name, result) in others {
+        let result = match result {
             Ok(_) => "exported".to_string(),
             Err(error) => error.to_string(),
         };

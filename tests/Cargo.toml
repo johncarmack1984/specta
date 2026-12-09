@@ -25,6 +25,7 @@ specta-swift = { path = "../specta-swift" }
 specta-typescript = { path = "../specta-typescript" }
 specta-zod = { path = "../specta-zod", features = ["serde"] }
 specta-valibot = { path = "../specta-valibot", features = ["serde"] }
+specta-vcl = { path = "../specta-vcl" }
 specta-effect = { path = "../specta-effect", features = ["serde"] }
 specta-elm = { path = "../specta-elm" }
 specta-rescript = { path = "../specta-rescript" }

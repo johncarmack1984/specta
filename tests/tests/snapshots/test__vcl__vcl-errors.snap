@@ -1,0 +1,22 @@
+---
+source: tests/tests/vcl.rs
+expression: out
+---
+no leading slash: route `api`: a path must start with `/`
+query in path: route `/a?b`: a path cannot hold `?`, `#` or `&`
+catch-all: route `/a/{*rest}`: catch-all `{*name}` segments are not supported
+colon param: route `/a/:id`: write parameters as `{name}`, not `:name`
+partial param: route `/a/x{id}`: a parameter must fill its whole segment
+bad param name: route `/a/{bad-name}`: a parameter name must be letters, digits or `_`
+duplicate: routes `/users/{id}` and `/users/{name}` have the same template
+missing query: route `/a` names no query type; add `.query::<T>()`, or `.untouched()` if its query must reach the origin unchanged
+hidden rename: route `/a`: serde reads different keys for `test::vcl::HiddenRename` than its Specta type shows (only serde: ["cursorName"]; only Specta: ["cursor_name"])
+hand-written struct: route `/a`: serde reads different keys for `test::vcl::HandWrittenStruct` than its Specta type shows (only serde: ["b"]; only Specta: [])
+hand-written map: route `/a`: serde deserializes `test::vcl::HandWrittenMap` as a map, which its Specta type does not show
+hand-written string: route `/a`: serde deserializes `test::vcl::HandWrittenString` as something other than a struct, which its Specta type does not show
+sub prefix digit: `1st` is not a VCL identifier: use a letter, then letters, digits or `_`
+sub prefix dash: `my-vcl` is not a VCL identifier: use a letter, then letters, digits or `_`
+host space: `bad host` is not a host name: use letters, digits, `.` and `-`
+host empty: `` is not a host name: use letters, digits, `.` and `-`
+max url len zero: max_url_len must be from 1 to 65535, not 0
+max url len huge: max_url_len must be from 1 to 65535, not 70000

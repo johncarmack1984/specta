@@ -82,6 +82,7 @@ mod typescript_alias_analysis;
 mod typescript_precedence;
 mod utils;
 mod valibot;
+mod vcl;
 mod zod;
 
 pub use types::{types, types_phased};

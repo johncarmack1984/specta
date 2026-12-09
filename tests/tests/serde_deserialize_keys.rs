@@ -51,18 +51,18 @@ fn render(keys: &DeserializeKeys) -> String {
 #[derive(Type, Deserialize, Default)]
 #[specta(collect = false)]
 #[serde(rename_all = "camelCase", default)]
-struct Page {
-    sort: Sort,
-    cursor: Option<String>,
-    cursor_name: Option<String>,
-    limit: Option<u32>,
-    initial: Option<String>,
+pub(crate) struct Page {
+    pub(crate) sort: Sort,
+    pub(crate) cursor: Option<String>,
+    pub(crate) cursor_name: Option<String>,
+    pub(crate) limit: Option<u32>,
+    pub(crate) initial: Option<String>,
 }
 
 #[derive(Type, Deserialize, Default)]
 #[specta(collect = false)]
 #[serde(rename_all = "camelCase")]
-enum Sort {
+pub(crate) enum Sort {
     #[default]
     Newest,
     Oldest,
@@ -73,18 +73,18 @@ enum Sort {
 /// A low-latency HLS playlist request's delivery directives.
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct BlockingReload {
+pub(crate) struct BlockingReload {
     #[serde(rename = "_HLS_msn")]
-    msn: Option<u64>,
+    pub(crate) msn: Option<u64>,
     #[serde(rename = "_HLS_part")]
-    part: Option<u64>,
+    pub(crate) part: Option<u64>,
     #[serde(rename = "_HLS_skip")]
-    skip: Option<Skip>,
+    pub(crate) skip: Option<Skip>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-enum Skip {
+pub(crate) enum Skip {
     #[serde(rename = "YES")]
     Yes,
     #[serde(rename = "v2")]
@@ -93,120 +93,120 @@ enum Skip {
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Search {
-    q: String,
+pub(crate) struct Search {
+    pub(crate) q: String,
     #[serde(alias = "p", alias = "pg")]
-    page: Option<u32>,
+    pub(crate) page: Option<u32>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Outer {
-    a: u32,
+pub(crate) struct Outer {
+    pub(crate) a: u32,
     #[serde(flatten)]
-    inner: Inner,
+    pub(crate) inner: Inner,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
 #[serde(rename_all = "kebab-case")]
-struct Inner {
-    b_value: u32,
+pub(crate) struct Inner {
+    pub(crate) b_value: u32,
     #[serde(flatten)]
-    deeper: Deeper,
+    pub(crate) deeper: Deeper,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Deeper {
-    c: Option<u32>,
+pub(crate) struct Deeper {
+    pub(crate) c: Option<u32>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct WithOptionalFlatten {
-    a: u32,
+pub(crate) struct WithOptionalFlatten {
+    pub(crate) a: u32,
     #[serde(flatten)]
-    extra: Option<Extra>,
+    pub(crate) extra: Option<Extra>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Extra {
-    x: u32,
+pub(crate) struct Extra {
+    pub(crate) x: u32,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct OpenMap {
-    a: u32,
+pub(crate) struct OpenMap {
+    pub(crate) a: u32,
     #[serde(flatten)]
-    rest: HashMap<String, String>,
+    pub(crate) rest: HashMap<String, String>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct FlattenedEnum {
-    a: u32,
+pub(crate) struct FlattenedEnum {
+    pub(crate) a: u32,
     #[serde(flatten)]
-    by: Lookup,
+    pub(crate) by: Lookup,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-enum Lookup {
+pub(crate) enum Lookup {
     ById(u64),
     ByName(String),
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Skips {
-    a: u32,
+pub(crate) struct Skips {
+    pub(crate) a: u32,
     #[serde(skip)]
-    b: u32,
+    pub(crate) b: u32,
     #[serde(skip_deserializing)]
-    c: u32,
+    pub(crate) c: u32,
     #[specta(skip)]
-    d: Option<bool>,
+    pub(crate) d: Option<bool>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Paged<T> {
+pub(crate) struct Paged<T> {
     #[serde(flatten)]
-    filter: T,
-    page: Option<u32>,
+    pub(crate) filter: T,
+    pub(crate) page: Option<u32>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct TagFilter {
-    tag: Vec<String>,
-    kind: Option<Sort>,
+pub(crate) struct TagFilter {
+    pub(crate) tag: Vec<String>,
+    pub(crate) kind: Option<Sort>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Node {
-    a: u32,
+pub(crate) struct Node {
+    pub(crate) a: u32,
     #[serde(flatten)]
-    next: Option<Box<Node>>,
+    pub(crate) next: Option<Box<Node>>,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
 #[serde(deny_unknown_fields)]
-struct Strict {
-    a: u32,
+pub(crate) struct Strict {
+    pub(crate) a: u32,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct DenyInFlatten {
-    a: u32,
+pub(crate) struct DenyInFlatten {
+    pub(crate) a: u32,
     #[serde(flatten)]
-    strict: Strict,
+    pub(crate) strict: Strict,
 }
 
 fn upper<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -216,32 +216,32 @@ fn upper<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
 #[serde(transparent)]
-struct Id(String);
+pub(crate) struct Id(String);
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Values {
-    id: Id,
-    ids: Vec<Id>,
-    lookup: Lookup,
-    pair: (u32, u32),
+pub(crate) struct Values {
+    pub(crate) id: Id,
+    pub(crate) ids: Vec<Id>,
+    pub(crate) lookup: Lookup,
+    pub(crate) pair: (u32, u32),
     #[serde(deserialize_with = "upper")]
-    shout: Option<String>,
+    pub(crate) shout: Option<String>,
     #[specta(type = String)]
-    overridden: u64,
+    pub(crate) overridden: u64,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct PageWire {
-    from_wire: String,
+pub(crate) struct PageWire {
+    pub(crate) from_wire: String,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
 #[serde(from = "PageWire")]
-struct PageFrom {
-    value: String,
+pub(crate) struct PageFrom {
+    pub(crate) value: String,
 }
 
 impl From<PageWire> for PageFrom {
@@ -255,22 +255,22 @@ impl From<PageWire> for PageFrom {
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
 #[specta(type = String)]
-struct OverriddenContainer {
-    a: u32,
+pub(crate) struct OverriddenContainer {
+    pub(crate) a: u32,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct OverriddenFlatten {
-    a: u32,
+pub(crate) struct OverriddenFlatten {
+    pub(crate) a: u32,
     #[serde(flatten)]
     #[specta(type = HashMap<String, String>)]
-    rest: Extra,
+    pub(crate) rest: Extra,
 }
 
 #[derive(Type, Deserialize)]
 #[specta(collect = false)]
-struct Tuple(u32, u32);
+pub(crate) struct Tuple(u32, u32);
 
 #[test]
 fn deserialize_keys_for_each_shape() {

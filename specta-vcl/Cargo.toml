@@ -1,0 +1,31 @@
+[package]
+name = "specta-vcl"
+description = "Generate VCL that keeps only the query parameters your Rust types read"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/specta-rs/specta"
+documentation = "https://docs.rs/specta-vcl/latest/specta-vcl"
+keywords = ["specta", "vcl", "varnish", "cache", "typesafe"]
+categories = ["web-programming", "caching"]
+readme = "../README.md"
+# A prototype: the release workflow publishes every crate in the workspace.
+publish = false
+
+# /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
+[package.metadata."docs.rs"]
+all-features = true
+
+[lints]
+workspace = true
+
+[dependencies]
+specta = { version = "=2.0.0-rc.29", path = "../specta" }
+specta-serde = { version = "=0.0.16", path = "../specta-serde" }
+serde = "1.0.228"
+thiserror = "2"
+
+[dev-dependencies]
+specta = { version = "=2.0.0-rc.29", path = "../specta", features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive"] }

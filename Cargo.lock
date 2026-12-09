@@ -2239,6 +2239,7 @@ dependencies = [
  "specta-typescript",
  "specta-util",
  "specta-valibot",
+ "specta-vcl",
  "specta-zod",
  "tempfile",
  "thiserror",
@@ -2277,6 +2278,16 @@ dependencies = [
  "specta-serde",
  "specta-typescript",
  "specta-util",
+]
+
+[[package]]
+name = "specta-vcl"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "specta",
+ "specta-serde",
+ "thiserror",
 ]
 
 [[package]]
